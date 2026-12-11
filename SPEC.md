@@ -58,7 +58,11 @@ fields, comments, and blank records are not supported. Header-only files are
 valid. The reader streams in order, preserves duplicates, and stops on the
 first invalid record with the file, physical row, and column in the error.
 
-To advertise a CSV through the session API, configure `OutboundUpdates` with
+An optional fifth `path_id` column distinguishes multiple paths for one
+IPv4 or IPv6 unicast prefix. Announcements and withdrawals carry a four-byte
+ID only in the direction negotiated via RFC 7911 (see the README for examples).
+
+To advertise a CSV through the session API, configure `SessionUpdates` with
 `new BgpRouteFileSource(path).ReadUpdatesAsync`. Each established session opens
 the file from row one. Consecutive rows with identical origin, ordered AS path,
 and next hop share a frame up to the 4096-byte limit. End of file flushes the
@@ -100,5 +104,5 @@ candidate must not change the surviving connection's phase.
 
 No best-path selection, route reflection, or forwarding-table installation.
 Live commands to selectively announce or withdraw after the initial load,
-address families beyond IPv4/IPv6 unicast, and ADD-PATH can follow without expanding this
+and address families beyond IPv4/IPv6 unicast can follow without expanding this
 first milestone.

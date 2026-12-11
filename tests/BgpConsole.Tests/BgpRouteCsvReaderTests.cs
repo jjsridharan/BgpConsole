@@ -118,6 +118,20 @@ public sealed class BgpRouteCsvReaderTests : IDisposable
         Assert.Equal((ushort)256, Assert.Single(segments[1].AsNumbers.ToArray()));
     }
 
+    /// <summary>
+    /// Reusing valid IPv4 next-hop text does not make it valid for a subsequent IPv6 prefix.
+    /// </summary>
+    [Fact]
+    public async Task CachedIpv4NextHopDoesNotBypassFamilyValidation()
+    {
+        await File.WriteAllTextAsync(path, Header + "192.0.2.0/24,192.0.2.1,,igp\n2001:db8::/32,192.0.2.1,,igp");
+        var error = await Assert.ThrowsAsync<InvalidDataException>(async () =>
+        {
+            await new BgpRouteFileSource(path).ReadUpdatesAsync().ToListAsync();
+        });
+        Assert.Contains("row 3, column 2 (next_hop): expected IPv6 next hop", error.Message);
+    }
+
     /// <inheritdoc/>
     public void Dispose()
     {

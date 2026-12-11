@@ -28,6 +28,11 @@ public readonly record struct BgpIpv4Prefix
     public byte Length { get; }
 
     /// <summary>
+    /// Optional per-NLRI path identifier. The enclosing UPDATE, not the bare prefix codec, writes this field.
+    /// </summary>
+    public uint? PathId { get; init; }
+
+    /// <summary>
     /// Gets the space this prefix occupies in the NLRI section.
     /// </summary>
     internal int EncodedLength => WireSize(Length);

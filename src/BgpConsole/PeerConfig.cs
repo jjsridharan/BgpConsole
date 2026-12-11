@@ -21,7 +21,7 @@ namespace BgpConsole;
 /// <param name="Capabilities">Named OPEN capabilities. Omit for a plain BGP-4 OPEN.</param>
 internal sealed record PeerConfig(string LocalAddress, string PeerAddress, ushort LocalAs, ushort PeerAs,
     string RouterId, int ListenPort = 179, int PeerPort = 179, ushort HoldTimeSeconds = 90,
-    bool Passive = false, string[]? Capabilities = null)
+    bool Passive = false, string[]? Capabilities = null, PeerConfig.AddPathConfig? AddPath = null)
 {
     /// <summary>
     /// Reads a case-sensitive camelCase config, rejecting typos and omitted required fields.
@@ -72,21 +72,89 @@ internal sealed record PeerConfig(string LocalAddress, string PeerAddress, ushor
         HashSet<string> seen = [];
         foreach (string name in Capabilities ?? [])
         {
-            if (name is not ("ipv4-unicast" or "ipv6-unicast" or "extended-next-hop") || !seen.Add(name))
+            if (!seen.Add(name))
             {
-                throw new InvalidDataException($"Unsupported or duplicate capability '{name}'. Supported: ipv4-unicast, ipv6-unicast, extended-next-hop.");
+                throw new InvalidDataException($"Duplicate capability '{name}'.");
             }
 
-            capabilities.Add(name == "extended-next-hop" ? new(5, new byte[] { 0, 1, 0, 1, 0, 2 })
-                : new(1, new byte[] { 0, name == "ipv4-unicast" ? (byte)1 : (byte)2, 0, 1 }));
+            switch (name)
+            {
+                case "ipv4-unicast":
+                    capabilities.Add(UnicastCapability(BgpAfi.Ipv4));
+                    break;
+                case "ipv6-unicast":
+                    capabilities.Add(UnicastCapability(BgpAfi.Ipv6));
+                    break;
+                case "extended-next-hop":
+                    byte[] tuple = new byte[6];
+                    BinaryPrimitives.WriteUInt16BigEndian(tuple, (ushort)BgpAfi.Ipv4);
+                    BinaryPrimitives.WriteUInt16BigEndian(tuple.AsSpan(2), (ushort)BgpSafi.Unicast);
+                    BinaryPrimitives.WriteUInt16BigEndian(tuple.AsSpan(4), (ushort)BgpAfi.Ipv6);
+                    capabilities.Add(new((byte)BgpCapabilityCode.ExtendedNextHop, tuple));
+                    break;
+                default:
+                    throw new InvalidDataException($"Unsupported capability '{name}'. Supported: ipv4-unicast, ipv6-unicast, extended-next-hop.");
+            }
         }
         if (seen.Contains("extended-next-hop") && !seen.Contains("ipv4-unicast"))
         {
             throw new InvalidDataException("extended-next-hop requires ipv4-unicast (MP IPv4 NLRI).");
         }
 
+        if (AddPath is not null)
+        {
+            var tuples = new List<byte>(8);
+            AppendMode(BgpAfi.Ipv4, AddPath.Ipv4);
+            AppendMode(BgpAfi.Ipv6, AddPath.Ipv6);
+            if (tuples.Count != 0)
+            {
+                capabilities.Add(new((byte)BgpCapabilityCode.AddPath, tuples.ToArray()));
+            }
+
+            void AppendMode(BgpAfi afi, string direction)
+            {
+                var mode = direction switch
+                {
+                    "none" => BgpAddPathMode.None,
+                    "send" => BgpAddPathMode.Send,
+                    "receive" => BgpAddPathMode.Receive,
+                    "both" => BgpAddPathMode.Both,
+                    _ => throw new InvalidDataException($"Invalid addPath direction '{direction}' for {afi}."),
+                };
+                if (mode == BgpAddPathMode.None)
+                {
+                    return;
+                }
+                if (afi == BgpAfi.Ipv6 && !seen.Contains("ipv6-unicast"))
+                {
+                    throw new InvalidDataException("IPv6 ADD-PATH requires ipv6-unicast.");
+                }
+                tuples.AddRange([0, (byte)afi, (byte)BgpSafi.Unicast, (byte)mode]);
+            }
+        }
+
         return (new(local, ListenPort), new(peer, PeerPort),
             new(LocalAs, HoldTimeSeconds, BinaryPrimitives.ReadUInt32BigEndian(id.GetAddressBytes()), capabilities));
+    }
+
+    /// <summary>
+    /// Optional per-family ADD-PATH directions. Omitted families retain standard NLRI encoding.
+    /// </summary>
+    /// <param name="Ipv4">Classic or MP IPv4 unicast.</param>
+    /// <param name="Ipv6">MP IPv6 unicast.</param>
+    internal sealed record AddPathConfig(string Ipv4 = "none", string Ipv6 = "none");
+
+    /// <summary>
+    /// Encodes the MP unicast capability for a configured address family.
+    /// </summary>
+    /// <param name="afi">Address family to advertise.</param>
+    /// <returns>The capability to include in OPEN.</returns>
+    private static BgpCapability UnicastCapability(BgpAfi afi)
+    {
+        byte[] family = new byte[4];
+        BinaryPrimitives.WriteUInt16BigEndian(family, (ushort)afi);
+        family[3] = (byte)BgpSafi.Unicast;
+        return new((byte)BgpCapabilityCode.Multiprotocol, family);
     }
 
     /// <summary>

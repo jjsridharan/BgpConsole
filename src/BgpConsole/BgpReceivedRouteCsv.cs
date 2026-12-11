@@ -19,15 +19,16 @@ internal static class BgpReceivedRouteCsv
     /// <param name="writer">Caller-owned CSV writer.</param>
     /// <param name="peer">Source peer's transport address.</param>
     /// <param name="update">One received UPDATE; borrowed bytes are consumed before returning.</param>
-    internal static void Write(TextWriter writer, IPAddress peer, BgpUpdateMessage update)
+    internal static void Write(TextWriter writer, IPAddress peer, BgpUpdateMessage update, bool includePathId)
     {
         string source = peer.ToString();
         foreach (var prefix in update.Withdrawn)
         {
-            writer.WriteLine($"{source},withdraw,{FormatPrefix(prefix)},,,,");
+            writer.WriteLine($"{source},withdraw,{FormatPrefix(prefix)},,,,{Suffix(prefix.PathId)}");
         }
 
         List<IPNetwork>? mpAnnounced = null;
+        List<uint>? mpIds = null;
         string mpHop = "";
         foreach (var attr in update.Attributes)
         {
@@ -36,17 +37,18 @@ internal static class BgpReceivedRouteCsv
                 continue;
             }
 
-            var (hops, networks) = attr.IsIpv4Unicast ? BgpIpv6Unicast.DecodeIpv4(attr) : BgpIpv6Unicast.Decode(attr);
+            var (hops, networks, ids) = BgpIpv6Unicast.DecodePaths(attr);
             if (attr.Type == BgpPathAttributeType.MpUnreach)
             {
-                foreach (var network in networks)
+                for (int i = 0; i < networks.Count; i++)
                 {
-                    writer.WriteLine($"{source},withdraw,{network},,,,");
+                    writer.WriteLine($"{source},withdraw,{networks[i]},,,,{Suffix(ids?[i])}");
                 }
             }
             else
             {
                 mpAnnounced = networks;
+                mpIds = ids;
                 mpHop = string.Join<IPAddress>(' ', hops);
             }
         }
@@ -82,18 +84,23 @@ internal static class BgpReceivedRouteCsv
             string attributes = $"{asPath},{origin},{string.Join(' ', raw)}";
             if (mpAnnounced is not null)
             {
-                foreach (var prefix in mpAnnounced)
+                for (int i = 0; i < mpAnnounced.Count; i++)
                 {
-                    writer.WriteLine($"{source},announce,{prefix},{mpHop},{attributes}");
+                    writer.WriteLine($"{source},announce,{mpAnnounced[i]},{mpHop},{attributes}{Suffix(mpIds?[i])}");
                 }
             }
             foreach (var prefix in update.Announced)
             {
-                writer.WriteLine($"{source},announce,{FormatPrefix(prefix)},{nextHop},{attributes}");
+                writer.WriteLine($"{source},announce,{FormatPrefix(prefix)},{nextHop},{attributes}{Suffix(prefix.PathId)}");
             }
         }
 
         writer.Flush();
+
+        string Suffix(uint? id)
+        {
+            return includePathId ? "," + id?.ToString(CultureInfo.InvariantCulture) : "";
+        }
     }
 
     /// <summary>

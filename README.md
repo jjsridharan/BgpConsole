@@ -33,7 +33,31 @@ to skip dump decoding, formatting, and file writes.
 | `listenPort`, `peerPort` | Default 179. Local port 0 lets the OS allocate a port. |
 | `holdTimeSeconds` | Default 90. Zero disables hold and keepalive timers; otherwise at least 3. |
 | `passive` | Default false. True accepts inbound TCP only, including after a disconnect. |
-| `capabilities` | Optional array: `ipv4-unicast`, `ipv6-unicast`, `extended-next-hop`. Default `[]`. `extended-next-hop` requires `ipv4-unicast`. ADD-PATH, four-octet AS and arbitrary capability codes are not supported. |
+| `capabilities` | Optional array: `ipv4-unicast`, `ipv6-unicast`, `extended-next-hop`. Default `[]`. `extended-next-hop` requires `ipv4-unicast`. Four-octet AS and arbitrary capability codes are not supported. |
+| `addPath` | Optional object, e.g. `{"ipv4":"both","ipv6":"receive"}`. Each direction is `none` (default), `send`, `receive`, or `both`. IPv6 requires `ipv6-unicast`. |
+
+### Multiple paths to the same prefix (RFC 7911)
+
+Set `addPath` independently on each peer. Sending requires local `send` and
+remote `receive` for the **same AFI/SAFI**; receiving requires the reverse.
+Directions are recalculated on reconnect. IPv4 NLRI with an IPv6 next hop
+uses the IPv4 path-ID mode. ADD-PATH does not itself enable an MP family.
+
+```csv
+prefix,next_hop,as_path,origin,path_id
+198.51.100.0/24,192.0.2.1,64512,igp,100
+198.51.100.0/24,192.0.2.2,64513,igp,200
+2001:db8:1::/48,2001:db8::1,64512,igp,100
+2001:db8:1::/48,2001:db8::2,64513,igp,200
+```
+
+`path_id` is an optional fifth column. IDs are unsigned 32-bit integers; choose
+distinct IDs for distinct paths to the same prefix. A missing or blank ID uses
+zero when sending with ADD-PATH, or ordinary NLRI otherwise. An explicit ID
+without negotiated send permission fails the file load rather than silently
+collapsing paths. The dump adds a trailing `path_id` column if local receive is
+configured; cells are blank for ordinary NLRI and populated for identified
+announcements and withdrawals. Input CSV is still an initial announcement list.
 
 ### IPv6 unicast
 

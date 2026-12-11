@@ -12,7 +12,13 @@ namespace BgpConsole;
 /// <param name="NextHop">IPv4 next hop with the first octet in the high byte.</param>
 /// <param name="AsPath">Two-octet AS sequence, leftmost first; owned by this row.</param>
 /// <param name="Origin">Advertised ORIGIN value.</param>
-public readonly record struct BgpRoute(BgpIpv4Prefix Prefix, uint NextHop, ReadOnlyMemory<ushort> AsPath, BgpOrigin Origin);
+public readonly record struct BgpRoute(BgpIpv4Prefix Prefix, uint NextHop, ReadOnlyMemory<ushort> AsPath, BgpOrigin Origin)
+{
+    /// <summary>
+    /// Optional explicit identifier for this route when advertised with ADD-PATH.
+    /// </summary>
+    public uint? PathId { get; init; }
+}
 
 /// <summary>
 /// Streams initial announcements from a four-column CSV file without opening a BGP connection.
@@ -22,7 +28,7 @@ public static class BgpRouteCsvReader
     /// <summary>
     /// Column order for the initial announcement format.
     /// </summary>
-    private static readonly string[] Columns = ["prefix", "next_hop", "as_path", "origin"];
+    private static readonly string[] Columns = ["prefix", "next_hop", "as_path", "origin", "path_id"];
 
     /// <summary>
     /// Reads the header and yields validated rows in file order. Each enumeration starts at the beginning.
@@ -56,17 +62,19 @@ public static class BgpRouteCsvReader
         string path, [EnumeratorCancellation] CancellationToken cancellationToken)
     {
         int row = 0;
+        bool pathIds = false;
+        var hops = new NextHopCache();
         await foreach (string line in File.ReadLinesAsync(path, cancellationToken))
         {
             cancellationToken.ThrowIfCancellationRequested();
             row++;
             if (row == 1)
             {
-                ReadHeader(line, path);
+                pathIds = ReadHeader(line, path);
                 continue;
             }
 
-            yield return ReadRoute(line, path, row);
+            yield return ReadRoute(line, path, row, hops, pathIds);
         }
 
         if (row == 0)
@@ -80,15 +88,17 @@ public static class BgpRouteCsvReader
     /// </summary>
     /// <param name="line">Header line.</param>
     /// <param name="path">Source file for diagnostics.</param>
-    private static void ReadHeader(ReadOnlySpan<char> line, string path)
+    private static bool ReadHeader(ReadOnlySpan<char> line, string path)
     {
-        for (int i = 0; i < Columns.Length; i++)
+        bool pathIds = line.Count(',') >= 4;
+        for (int i = 0; i < (pathIds ? 5 : 4); i++)
         {
-            if (!Field(ref line, path, 1, i).SequenceEqual(Columns[i]))
+            if (!Field(ref line, path, 1, i, pathIds).SequenceEqual(Columns[i]))
             {
                 throw Error(path, 1, i, $"expected header '{Columns[i]}'");
             }
         }
+        return pathIds;
     }
 
     /// <summary>
@@ -97,8 +107,9 @@ public static class BgpRouteCsvReader
     /// <param name="line">One announcement record.</param>
     /// <param name="path">Source file for diagnostics.</param>
     /// <param name="row">One-based physical line number.</param>
+    /// <param name="hops">Last successfully parsed next hop for this enumeration only.</param>
     /// <returns>The typed route.</returns>
-    private static (BgpRoute Route, (IPNetwork Prefix, IPAddress NextHop)? Mp) ReadRoute(ReadOnlySpan<char> line, string path, int row)
+    private static (BgpRoute Route, (IPNetwork Prefix, IPAddress NextHop)? Mp) ReadRoute(ReadOnlySpan<char> line, string path, int row, NextHopCache hops, bool pathIds)
     {
         var cidr = Field(ref line, path, row, 0);
         int slash = cidr.IndexOf('/');
@@ -114,7 +125,7 @@ public static class BgpRouteCsvReader
                 throw Error(path, row, 0, "expected canonical IPv6 network and /0 through /128");
             }
 
-            if (hopText.Contains('%') || !IPAddress.TryParse(hopText, out var hop) || hop.AddressFamily != AddressFamily.InterNetworkV6)
+            if (!hops.TryParse(hopText, out _, out var hop) || hop is null)
             {
                 throw Error(path, row, 1, "expected IPv6 next hop");
             }
@@ -133,14 +144,13 @@ public static class BgpRouteCsvReader
             {
                 throw Error(path, row, 0, "network prefix has host bits set");
             }
-            if (hopText.Contains(':') && !hopText.Contains('%') && IPAddress.TryParse(hopText, out var hop) &&
-                hop.AddressFamily == AddressFamily.InterNetworkV6)
-            {
-                mp = (IPNetwork.Parse(cidr), hop);
-            }
-            else if (!TryAddress(hopText, out nextHop))
+            if (!hops.TryParse(hopText, out nextHop, out var hop))
             {
                 throw Error(path, row, 1, "expected IPv4 or IPv6 next hop");
+            }
+            if (hop is not null)
+            {
+                mp = (IPNetwork.Parse(cidr), hop);
             }
         }
 
@@ -163,14 +173,27 @@ public static class BgpRouteCsvReader
             numbers[count++] = number;
         }
 
-        BgpOrigin origin = Field(ref line, path, row, 3) switch
+        BgpOrigin origin = Field(ref line, path, row, 3, pathIds) switch
         {
             "igp" => BgpOrigin.Igp,
             "egp" => BgpOrigin.Egp,
             "incomplete" => BgpOrigin.Incomplete,
             _ => throw Error(path, row, 3, "expected igp, egp, or incomplete"),
         };
-        return (new BgpRoute(prefix, nextHop, numbers.AsMemory(0, count), origin), mp);
+        uint? id = null;
+        if (pathIds)
+        {
+            var text = Field(ref line, path, row, 4, true);
+            if (!text.IsEmpty)
+            {
+                if (!uint.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out uint value))
+                {
+                    throw Error(path, row, 4, "expected an unsigned 32-bit path identifier");
+                }
+                id = value;
+            }
+        }
+        return (new BgpRoute(prefix, nextHop, numbers.AsMemory(0, count), origin) { PathId = id }, mp);
     }
 
     /// <summary>
@@ -181,17 +204,18 @@ public static class BgpRouteCsvReader
     /// <param name="row">One-based line number.</param>
     /// <param name="column">Zero-based expected column.</param>
     /// <returns>Trimmed field text without enclosing quotes.</returns>
-    private static ReadOnlySpan<char> Field(ref ReadOnlySpan<char> line, string path, int row, int column)
+    private static ReadOnlySpan<char> Field(ref ReadOnlySpan<char> line, string path, int row, int column, bool pathIds = false)
     {
         int comma = line.IndexOf(',');
-        if (comma < 0 && column < Columns.Length - 1)
+        int last = pathIds ? 4 : 3;
+        if (comma < 0 && column < last)
         {
             throw Error(path, row, column + 1, "missing field");
         }
 
-        if (comma >= 0 && column == Columns.Length - 1)
+        if (comma >= 0 && column == last)
         {
-            throw Error(path, row, column, "unexpected extra field after origin");
+            throw Error(path, row, column, $"unexpected extra field after {Columns[last]}");
         }
 
         var text = (comma < 0 ? line : line[..comma]).Trim();
@@ -232,6 +256,73 @@ public static class BgpRouteCsvReader
         }
 
         return count == 4;
+    }
+
+    /// <summary>
+    /// One-entry cache for adjacent CSV rows. Prefixes and failed parses are never cached.
+    /// </summary>
+    private sealed class NextHopCache
+    {
+        /// <summary>
+        /// Reused key storage, large enough for an unscoped IPv6 literal with a dotted IPv4 tail.
+        /// </summary>
+        private readonly char[] key = new char[45];
+
+        /// <summary>
+        /// Occupied key length, or -1 before the first cacheable value.
+        /// </summary>
+        private int keyLength = -1;
+
+        /// <summary>
+        /// Cached IPv4 address, or zero for an IPv6 entry.
+        /// </summary>
+        private uint ipv4;
+
+        /// <summary>
+        /// Cached IPv6 address, or null for an IPv4 entry.
+        /// </summary>
+        private IPAddress? ipv6;
+
+        /// <summary>
+        /// Reuses a matching key; otherwise validates and stores the new address without allocating a key string.
+        /// </summary>
+        /// <param name="text">Trimmed next-hop field.</param>
+        /// <param name="v4">Parsed IPv4 address, or zero for IPv6.</param>
+        /// <param name="v6">Parsed IPv6 address, or null for IPv4.</param>
+        /// <returns>False for invalid input, leaving the previous entry untouched.</returns>
+        public bool TryParse(ReadOnlySpan<char> text, out uint v4, out IPAddress? v6)
+        {
+            if (text.Length == keyLength && text.SequenceEqual(key.AsSpan(0, keyLength)))
+            {
+                v4 = ipv4;
+                v6 = ipv6;
+                return true;
+            }
+
+            v4 = 0;
+            v6 = null;
+            if (text.Contains(':'))
+            {
+                if (text.Contains('%') || !IPAddress.TryParse(text, out v6) || v6.AddressFamily != AddressFamily.InterNetworkV6)
+                {
+                    return false;
+                }
+            }
+            else if (!TryAddress(text, out v4))
+            {
+                return false;
+            }
+
+            keyLength = -1;
+            if (text.Length <= key.Length)
+            {
+                text.CopyTo(key);
+                keyLength = text.Length;
+                ipv4 = v4;
+                ipv6 = v6;
+            }
+            return true;
+        }
     }
 
     /// <summary>

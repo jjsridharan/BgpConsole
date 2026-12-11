@@ -15,12 +15,24 @@ public sealed class BgpRouteFileSource(string path)
     /// </summary>
     /// <param name="cancellationToken">Stops reading and batching for the current session.</param>
     /// <returns>Announcements in input order, suitable for <see cref="BgpPeerSessionManager.OutboundUpdates"/>.</returns>
-    public async IAsyncEnumerable<BgpUpdateMessage> ReadUpdatesAsync([EnumeratorCancellation] CancellationToken cancellationToken = default)
+    public IAsyncEnumerable<BgpUpdateMessage> ReadUpdatesAsync(CancellationToken cancellationToken = default)
+    {
+        return ReadUpdatesAsync(BgpAddPathFamilies.None, cancellationToken);
+    }
+
+    /// <summary>
+    /// Prepares frame-sized batches with the path-ID layout negotiated for this outbound session.
+    /// </summary>
+    /// <param name="families">Families requiring path identifiers.</param>
+    /// <param name="cancellationToken">Stops this file replay.</param>
+    /// <returns>Ordered route announcements.</returns>
+    public async IAsyncEnumerable<BgpUpdateMessage> ReadUpdatesAsync(BgpAddPathFamilies families, [EnumeratorCancellation] CancellationToken cancellationToken)
     {
         BgpRoute previous = default;
         BgpPathAttribute[] attributes = [];
         List<BgpIpv4Prefix> prefixes = [];
         List<IPNetwork> mpPrefixes = [];
+        List<uint>? mpIds = null;
         IPAddress? ipv6Hop = null;
         int mpLength = 21;
         int baseSize = 0;
@@ -34,6 +46,17 @@ public sealed class BgpRouteFileSource(string path)
                 route.NextHop != previous.NextHop || route.Origin != previous.Origin ||
                 !route.AsPath.Span.SequenceEqual(previous.AsPath.Span);
             int prefixSize = mp is { } entry ? 1 + (entry.Prefix.PrefixLength + 7) / 8 : route.Prefix.EncodedLength;
+            var family = mp?.Prefix.BaseAddress.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6
+                ? BgpAddPathFamilies.Ipv6 : BgpAddPathFamilies.Ipv4;
+            bool addPath = (families & family) != 0;
+            if (!addPath && route.PathId.HasValue)
+            {
+                throw new InvalidDataException($"{path}: row {row}: explicit path_id requires negotiated {family} ADD-PATH send.");
+            }
+            if (addPath)
+            {
+                prefixSize += sizeof(uint);
+            }
             bool extendsHeader = mp.HasValue && mpLength <= 255 && mpLength + prefixSize > 255;
             if ((prefixes.Count != 0 || mpPrefixes.Count != 0) &&
                 (changed || size + prefixSize + (extendsHeader ? 1 : 0) > BgpMessageHeader.MaxLength))
@@ -41,6 +64,7 @@ public sealed class BgpRouteFileSource(string path)
                 yield return FinishBatch();
                 prefixes = [];
                 mpPrefixes = [];
+                mpIds = null;
                 mpLength = 21;
                 size = baseSize;
             }
@@ -74,10 +98,14 @@ public sealed class BgpRouteFileSource(string path)
                 }
                 mpLength += prefixSize;
                 mpPrefixes.Add(network.Prefix);
+                if (addPath)
+                {
+                    (mpIds ??= []).Add(route.PathId ?? 0);
+                }
             }
             else
             {
-                prefixes.Add(route.Prefix);
+                prefixes.Add(route.Prefix with { PathId = addPath ? route.PathId ?? 0u : null });
             }
             if (size > BgpMessageHeader.MaxLength)
             {
@@ -98,7 +126,7 @@ public sealed class BgpRouteFileSource(string path)
                 return new([], attributes, prefixes);
             }
             var reach = mpPrefixes[0].BaseAddress.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork
-                ? BgpIpv6Unicast.EncodeIpv4(mpPrefixes, ipv6Hop) : BgpIpv6Unicast.Encode(mpPrefixes, ipv6Hop);
+                ? BgpIpv6Unicast.EncodeIpv4(mpPrefixes, ipv6Hop, mpIds) : BgpIpv6Unicast.Encode(mpPrefixes, ipv6Hop, mpIds);
             return new([], [reach, .. attributes], []);
         }
     }

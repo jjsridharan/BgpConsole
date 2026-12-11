@@ -66,7 +66,7 @@ internal static class Program
             // Check access now, without parsing a potentially large route file twice.
             File.OpenRead(routePath).Dispose();
             var source = new BgpRouteFileSource(routePath);
-            var manager = new BgpPeerSessionManager { Passive = config.Passive, OutboundUpdates = ReadRoutesAsync };
+            var manager = new BgpPeerSessionManager { Passive = config.Passive, SessionUpdates = ReadRoutesAsync };
             manager.Established += (remote, outbound) =>
             {
                 Console.Error.WriteLine($"Established {peer.Address} AS {remote.MyAs} ({(outbound ? "outbound" : "inbound")}).");
@@ -75,13 +75,14 @@ internal static class Program
             using var dump = outputPath is null ? null : new StreamWriter(new FileStream(outputPath, FileMode.CreateNew, FileAccess.Write, FileShare.Read));
             if (dump is not null)
             {
-                dump.WriteLine(BgpReceivedRouteCsv.Header);
+                bool includePathId = BgpAddPath.Offers(open).Receive != BgpAddPathFamilies.None;
+                dump.WriteLine(BgpReceivedRouteCsv.Header + (includePathId ? ",path_id" : ""));
                 dump.Flush();
                 manager.DecodedUpdateReceived += update =>
                 {
                     try
                     {
-                        BgpReceivedRouteCsv.Write(dump, peer.Address, update);
+                        BgpReceivedRouteCsv.Write(dump, peer.Address, update, includePathId);
                     }
                     catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                     {
@@ -95,9 +96,9 @@ internal static class Program
             Console.Error.WriteLine($"Listening on {listener.LocalEndPoint}; peer {peer}; passive={config.Passive}.");
             await manager.RunAsync(listener, peer, open, config.PeerAs, stop.Token);
 
-            async IAsyncEnumerable<BgpUpdateMessage> ReadRoutesAsync([EnumeratorCancellation] CancellationToken token)
+            async IAsyncEnumerable<BgpUpdateMessage> ReadRoutesAsync(BgpAddPathFamilies families, [EnumeratorCancellation] CancellationToken token)
             {
-                await using var rows = source.ReadUpdatesAsync(token).GetAsyncEnumerator();
+                await using var rows = source.ReadUpdatesAsync(families, token).GetAsyncEnumerator();
                 while (true)
                 {
                     try

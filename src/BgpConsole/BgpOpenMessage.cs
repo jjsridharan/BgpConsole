@@ -24,11 +24,6 @@ public sealed record BgpOpenMessage(ushort MyAs, ushort HoldTime, uint Identifie
     private const int FixedSize = 10;
 
     /// <summary>
-    /// Optional parameter type containing one or more capability entries.
-    /// </summary>
-    private const byte CapabilityParameter = 2;
-
-    /// <summary>
     /// Reads one complete OPEN payload. Capability data does not alias the input buffer.
     /// </summary>
     /// <param name="source">Exactly the OPEN payload, excluding the common BGP header.</param>
@@ -50,7 +45,7 @@ public sealed record BgpOpenMessage(ushort MyAs, ushort HoldTime, uint Identifie
         while (!parameters.IsEmpty)
         {
             var value = ReadEntry(ref parameters, out byte type);
-            if (type != CapabilityParameter || value.IsEmpty)
+            if ((BgpOpenParameterType)type != BgpOpenParameterType.Capabilities || value.IsEmpty)
             {
                 throw new InvalidDataException($"Unsupported or empty OPEN optional parameter: {type}.");
             }
@@ -98,7 +93,7 @@ public sealed record BgpOpenMessage(ushort MyAs, ushort HoldTime, uint Identifie
         destination[9] = (byte)optionalLength;
         if (optionalLength != 0)
         {
-            destination[10] = CapabilityParameter;
+            destination[10] = (byte)BgpOpenParameterType.Capabilities;
             destination[11] = (byte)(optionalLength - 2);
             int offset = FixedSize + 2;
             foreach (var capability in Capabilities)

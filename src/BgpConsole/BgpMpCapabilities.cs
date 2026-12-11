@@ -1,3 +1,5 @@
+using System.Buffers.Binary;
+
 namespace BgpConsole;
 
 /// <summary>
@@ -17,7 +19,7 @@ internal readonly record struct BgpMpCapabilities(bool Ipv4, bool Ipv6, bool Sen
     /// <returns>Per-session permissions.</returns>
     internal static BgpMpCapabilities Negotiate(BgpOpenMessage local, BgpOpenMessage remote)
     {
-        return new(OffersFamily(local, 1) && OffersFamily(remote, 1), BgpIpv6Unicast.Negotiated(local, remote),
+        return new(OffersFamily(local, BgpAfi.Ipv4) && OffersFamily(remote, BgpAfi.Ipv4), BgpIpv6Unicast.Negotiated(local, remote),
             OffersExtended(remote), OffersExtended(local));
     }
 
@@ -50,12 +52,13 @@ internal readonly record struct BgpMpCapabilities(bool Ipv4, bool Ipv6, bool Sen
     /// <param name="open">OPEN to inspect.</param>
     /// <param name="afi">IPv4 or IPv6 AFI.</param>
     /// <returns>Whether that family was offered.</returns>
-    internal static bool OffersFamily(BgpOpenMessage open, byte afi)
+    internal static bool OffersFamily(BgpOpenMessage open, BgpAfi afi)
     {
         foreach (var cap in open.Capabilities)
         {
             var value = cap.Value.Span;
-            if (cap.Code == 1 && value.Length == 4 && value[0] == 0 && value[1] == afi && value[3] == 1)
+            if ((BgpCapabilityCode)cap.Code == BgpCapabilityCode.Multiprotocol && value.Length == 4 &&
+                BinaryPrimitives.ReadUInt16BigEndian(value) == (ushort)afi && (BgpSafi)value[3] == BgpSafi.Unicast)
             {
                 return true;
             }
@@ -73,7 +76,7 @@ internal readonly record struct BgpMpCapabilities(bool Ipv4, bool Ipv6, bool Sen
         bool found = false;
         foreach (var cap in open.Capabilities)
         {
-            if (cap.Code != 5)
+            if ((BgpCapabilityCode)cap.Code != BgpCapabilityCode.ExtendedNextHop)
             {
                 continue;
             }
@@ -84,7 +87,10 @@ internal readonly record struct BgpMpCapabilities(bool Ipv4, bool Ipv6, bool Sen
             }
             while (!value.IsEmpty)
             {
-                found |= value[..6].SequenceEqual((ReadOnlySpan<byte>)[0, 1, 0, 1, 0, 2]);
+                // RFC 8950 uses two octets for each tuple field, including SAFI.
+                found |= BinaryPrimitives.ReadUInt16BigEndian(value) == (ushort)BgpAfi.Ipv4 &&
+                    BinaryPrimitives.ReadUInt16BigEndian(value[2..]) == (ushort)BgpSafi.Unicast &&
+                    BinaryPrimitives.ReadUInt16BigEndian(value[4..]) == (ushort)BgpAfi.Ipv6;
                 value = value[6..];
             }
         }

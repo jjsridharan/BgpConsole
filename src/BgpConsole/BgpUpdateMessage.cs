@@ -23,7 +23,7 @@ public sealed record BgpUpdateMessage(IReadOnlyList<BgpIpv4Prefix> Withdrawn,
     /// </summary>
     /// <param name="payload">One complete payload. Parsed attribute values borrow this memory.</param>
     /// <returns>The withdrawn prefixes, path attributes, and announced prefixes.</returns>
-    public static BgpUpdateMessage Read(ReadOnlyMemory<byte> payload)
+    public static BgpUpdateMessage Read(ReadOnlyMemory<byte> payload, BgpAddPathFamilies addPath = BgpAddPathFamilies.None)
     {
         if (payload.Length > MaxPayload)
         {
@@ -35,11 +35,13 @@ public sealed record BgpUpdateMessage(IReadOnlyList<BgpIpv4Prefix> Withdrawn,
         List<BgpPathAttribute> parsed = [];
         while (!attributes.IsEmpty)
         {
-            parsed.Add(BgpPathAttribute.Read(attributes, out int consumed));
+            var attr = BgpPathAttribute.Read(attributes, out int consumed);
+            parsed.Add(attr with { HasPathIdentifiers = UsesMpPathIds(attr, addPath) });
             attributes = attributes[consumed..];
         }
 
-        return new BgpUpdateMessage(ReadPrefixes(withdrawn.Span), parsed, ReadPrefixes(payload.Span));
+        bool ipv4 = (addPath & BgpAddPathFamilies.Ipv4) != 0;
+        return new BgpUpdateMessage(ReadPrefixes(withdrawn.Span, ipv4), parsed, ReadPrefixes(payload.Span, ipv4));
     }
 
     /// <summary>
@@ -47,7 +49,7 @@ public sealed record BgpUpdateMessage(IReadOnlyList<BgpIpv4Prefix> Withdrawn,
     /// </summary>
     /// <param name="destination">Caller-owned payload buffer. Discard its contents if encoding fails.</param>
     /// <returns>The number of payload bytes written, excluding the common header.</returns>
-    public int Write(Span<byte> destination)
+    public int Write(Span<byte> destination, BgpAddPathFamilies addPath = BgpAddPathFamilies.None)
     {
         if (destination.Length < 4)
         {
@@ -58,7 +60,7 @@ public sealed record BgpUpdateMessage(IReadOnlyList<BgpIpv4Prefix> Withdrawn,
         int offset = 2;
         foreach (var prefix in Withdrawn)
         {
-            offset += prefix.Write(destination[offset..^2]);
+            offset += WritePrefix(prefix, destination[offset..^2], addPath);
         }
 
         BinaryPrimitives.WriteUInt16BigEndian(destination, (ushort)(offset - 2));
@@ -66,13 +68,18 @@ public sealed record BgpUpdateMessage(IReadOnlyList<BgpIpv4Prefix> Withdrawn,
         offset += 2;
         foreach (var attribute in Attributes)
         {
+            bool emptyMpWithdrawal = attribute.Type == BgpPathAttributeType.MpUnreach && attribute.Value.Length == 3;
+            if (!emptyMpWithdrawal && attribute.HasPathIdentifiers != UsesMpPathIds(attribute, addPath))
+            {
+                throw new InvalidDataException("MP NLRI path-ID encoding does not match the negotiated send direction.");
+            }
             offset += attribute.Write(destination[offset..]);
         }
 
         BinaryPrimitives.WriteUInt16BigEndian(destination[attributesLengthOffset..], (ushort)(offset - attributesLengthOffset - 2));
         foreach (var prefix in Announced)
         {
-            offset += prefix.Write(destination[offset..]);
+            offset += WritePrefix(prefix, destination[offset..], addPath);
         }
 
         return offset;
@@ -106,15 +113,51 @@ public sealed record BgpUpdateMessage(IReadOnlyList<BgpIpv4Prefix> Withdrawn,
     /// </summary>
     /// <param name="source">Either the withdrawn routes section or the trailing NLRI.</param>
     /// <returns>Prefixes in wire order.</returns>
-    private static List<BgpIpv4Prefix> ReadPrefixes(ReadOnlySpan<byte> source)
+    private static List<BgpIpv4Prefix> ReadPrefixes(ReadOnlySpan<byte> source, bool pathIds)
     {
         List<BgpIpv4Prefix> prefixes = [];
         while (!source.IsEmpty)
         {
-            prefixes.Add(BgpIpv4Prefix.Read(source, out int consumed));
+            uint? id = null;
+            if (pathIds)
+            {
+                if (source.Length < sizeof(uint))
+                {
+                    throw new InvalidDataException("Truncated IPv4 path identifier.");
+                }
+                id = BinaryPrimitives.ReadUInt32BigEndian(source);
+                source = source[sizeof(uint)..];
+            }
+            prefixes.Add(BgpIpv4Prefix.Read(source, out int consumed) with { PathId = id });
             source = source[consumed..];
         }
 
         return prefixes;
+    }
+
+    /// <summary>
+    /// Selects the path-ID mode by NLRI family, never by the next-hop family.
+    /// </summary>
+    private static bool UsesMpPathIds(BgpPathAttribute attr, BgpAddPathFamilies families)
+    {
+        return (attr.IsIpv4Unicast && (families & BgpAddPathFamilies.Ipv4) != 0) ||
+            (attr.IsIpv6Unicast && (families & BgpAddPathFamilies.Ipv6) != 0);
+    }
+
+    /// <summary>
+    /// Writes a classic IPv4 NLRI, prefixing the network-order ID only in negotiated mode.
+    /// </summary>
+    private static int WritePrefix(BgpIpv4Prefix prefix, Span<byte> destination, BgpAddPathFamilies families)
+    {
+        if ((families & BgpAddPathFamilies.Ipv4) != 0)
+        {
+            BinaryPrimitives.WriteUInt32BigEndian(destination, prefix.PathId ?? 0);
+            return sizeof(uint) + prefix.Write(destination[sizeof(uint)..]);
+        }
+        if (prefix.PathId.HasValue)
+        {
+            throw new InvalidDataException("Cannot send an explicit IPv4 path identifier without ADD-PATH.");
+        }
+        return prefix.Write(destination);
     }
 }

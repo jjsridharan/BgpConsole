@@ -35,16 +35,31 @@ public enum BgpPathAttributeType : byte
 public readonly record struct BgpPathAttribute(BgpPathAttributeFlags Flags, BgpPathAttributeType Type, ReadOnlyMemory<byte> Value)
 {
     /// <summary>
+    /// Indicates that the embedded MP NLRI includes path identifiers. Never inferred from the payload bytes.
+    /// </summary>
+    public bool HasPathIdentifiers { get; init; }
+
+    /// <summary>
     /// Whether this attribute carries IPv6-unicast MP NLRI (AFI 2, SAFI 1).
     /// </summary>
-    internal bool IsIpv6Unicast => Type is BgpPathAttributeType.MpReach or BgpPathAttributeType.MpUnreach &&
-        Value.Span.StartsWith((ReadOnlySpan<byte>)[0, 2, 1]);
+    internal bool IsIpv6Unicast => IsMpUnicast(BgpAfi.Ipv6);
 
     /// <summary>
     /// Whether this MP attribute carries IPv4 unicast NLRI.
     /// </summary>
-    internal bool IsIpv4Unicast => Type is BgpPathAttributeType.MpReach or BgpPathAttributeType.MpUnreach &&
-        Value.Span.StartsWith((ReadOnlySpan<byte>)[0, 1, 1]);
+    internal bool IsIpv4Unicast => IsMpUnicast(BgpAfi.Ipv4);
+
+    /// <summary>
+    /// Checks the MP attribute type and the AFI/SAFI preceding its NLRI.
+    /// </summary>
+    /// <param name="afi">Expected NLRI address family.</param>
+    /// <returns>Whether this is an MP unicast attribute for that family.</returns>
+    internal bool IsMpUnicast(BgpAfi afi)
+    {
+        return Type is BgpPathAttributeType.MpReach or BgpPathAttributeType.MpUnreach &&
+            Value.Length >= 3 && BinaryPrimitives.ReadUInt16BigEndian(Value.Span) == (ushort)afi &&
+            (BgpSafi)Value.Span[2] == BgpSafi.Unicast;
+    }
 
     /// <summary>
     /// Gets the encoded length including the flags, type and length field.

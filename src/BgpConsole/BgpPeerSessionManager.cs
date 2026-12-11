@@ -66,6 +66,12 @@ public sealed class BgpPeerSessionManager
     public Func<CancellationToken, IAsyncEnumerable<BgpUpdateMessage>>? OutboundUpdates { get; init; }
 
     /// <summary>
+    /// Outbound source that batches for the ADD-PATH send modes negotiated on each connection.
+    /// Use instead of OutboundUpdates when encoding multiprotocol routes with path IDs.
+    /// </summary>
+    public Func<BgpAddPathFamilies, CancellationToken, IAsyncEnumerable<BgpUpdateMessage>>? SessionUpdates { get; init; }
+
+    /// <summary>
     /// Reports decoded IPv4 updates synchronously. Attribute values borrow the receive buffer
     /// and must be copied if retained after the callback returns.
     /// </summary>
@@ -92,6 +98,10 @@ public sealed class BgpPeerSessionManager
         ArgumentNullException.ThrowIfNull(listener);
         ArgumentNullException.ThrowIfNull(peerEndpoint);
         ArgumentNullException.ThrowIfNull(localOpen);
+        if (OutboundUpdates is not null && SessionUpdates is not null)
+        {
+            throw new ArgumentException("Configure only one outbound UPDATE source.");
+        }
         if (listener.LocalEndPoint.AddressFamily != peerEndpoint.AddressFamily)
         {
             throw new ArgumentException("Local and peer endpoints must use the same address family.", nameof(peerEndpoint));
@@ -221,6 +231,7 @@ public sealed class BgpPeerSessionManager
                 {
                     progress.State = BgpSessionState.OpenSent;
                 });
+                var addPath = BgpAddPath.Negotiate(localOpen, peer);
                 lock (gate)
                 {
                     // For equal identifiers on external peering, the higher AS acts as the higher identifier.
@@ -258,7 +269,7 @@ public sealed class BgpPeerSessionManager
                     progress.State = BgpSessionState.Established;
                 }
 
-                await RunEstablishedAsync(stream, peer, outbound, hold, BgpMpCapabilities.Negotiate(localOpen, peer), clock, stop.Token);
+                await RunEstablishedAsync(stream, peer, outbound, hold, BgpMpCapabilities.Negotiate(localOpen, peer), addPath, clock, stop.Token);
             }
             catch (OperationCanceledException) when (lost.IsCancellationRequested && !lifetime.IsCancellationRequested)
             {
@@ -297,7 +308,7 @@ public sealed class BgpPeerSessionManager
     /// <param name="capabilities">Negotiated families and directional next-hop capabilities.</param>
     /// <param name="clock">Protocol timer clock.</param>
     /// <param name="token">Ends both directions of this connection.</param>
-    private async Task RunEstablishedAsync(Stream stream, BgpOpenMessage peer, bool outbound, ushort holdSeconds, BgpMpCapabilities capabilities, TimeProvider clock, CancellationToken token)
+    private async Task RunEstablishedAsync(Stream stream, BgpOpenMessage peer, bool outbound, ushort holdSeconds, BgpMpCapabilities capabilities, BgpAddPath addPath, TimeProvider clock, CancellationToken token)
     {
         var hold = holdSeconds == 0 ? Timeout.InfiniteTimeSpan : TimeSpan.FromSeconds(holdSeconds);
         using var expired = new CancellationTokenSource();
@@ -315,9 +326,10 @@ public sealed class BgpPeerSessionManager
             try
             {
                 Established?.Invoke(peer, outbound);
-                if (OutboundUpdates is { } source)
+                var updates = SessionUpdates?.Invoke(addPath.Send, stop.Token) ?? OutboundUpdates?.Invoke(stop.Token);
+                if (updates is not null)
                 {
-                    advertisements = SendUpdatesAsync(source);
+                    advertisements = SendUpdatesAsync(updates);
                     await Task.WhenAny(reader, writer, advertisements);
                 }
                 else
@@ -365,7 +377,7 @@ public sealed class BgpPeerSessionManager
                 {
                     if (DecodedUpdateReceived is not null || Ipv4UpdateReceived is not null)
                     {
-                        var decoded = BgpUpdateMessage.Read(payload);
+                        var decoded = BgpUpdateMessage.Read(payload, addPath.Receive);
                         if (!capabilities.Allows(decoded, sending: false))
                         {
                             throw new InvalidDataException("Received an unnegotiated MP family or next-hop encoding.");
@@ -389,11 +401,11 @@ public sealed class BgpPeerSessionManager
             }
         }
 
-        async Task SendUpdatesAsync(Func<CancellationToken, IAsyncEnumerable<BgpUpdateMessage>> source)
+        async Task SendUpdatesAsync(IAsyncEnumerable<BgpUpdateMessage> updates)
         {
             byte[] buffer = new byte[BgpMessageHeader.MaxLength];
             bool reported = false;
-            await foreach (var update in source(stop.Token).WithCancellation(stop.Token))
+            await foreach (var update in updates.WithCancellation(stop.Token))
             {
                 stop.Token.ThrowIfCancellationRequested();
                 if (!capabilities.Allows(update, sending: true))
@@ -405,7 +417,7 @@ public sealed class BgpPeerSessionManager
                     }
                     continue;
                 }
-                int length = update.Write(buffer.AsSpan(BgpMessageHeader.Size));
+                int length = update.Write(buffer.AsSpan(BgpMessageHeader.Size), addPath.Send);
                 await WriteFrameAsync(BgpMessageType.Update, buffer, length);
             }
 
