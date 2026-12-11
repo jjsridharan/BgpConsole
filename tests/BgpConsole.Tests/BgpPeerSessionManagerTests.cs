@@ -11,6 +11,63 @@ namespace BgpConsole.Tests;
 public sealed class BgpPeerSessionManagerTests
 {
     /// <summary>
+    /// Verifies actual CSV-to-wire frames, including a complete replay on a replacement TCP session.
+    /// </summary>
+    [Fact]
+    public async Task EstablishedSessionsAdvertiseCsvFromRowOne()
+    {
+        string path = Path.GetTempFileName();
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var token = limit.Token;
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(token);
+        using var local = new BgpTcpListener(new IPEndPoint(IPAddress.Loopback, 0));
+        try
+        {
+            await File.WriteAllTextAsync(path, """
+                prefix,next_hop,as_path,origin
+                203.0.113.0/25,192.0.2.1,64512 64496,igp
+                203.0.113.128/25,192.0.2.1,64512 64496,igp
+                198.51.100.0/24,192.0.2.2,64513,igp
+                """, token);
+            var manager = new BgpPeerSessionManager { Passive = true, OutboundUpdates = new BgpRouteFileSource(path).ReadUpdatesAsync };
+            var run = manager.RunAsync(local, new IPEndPoint(IPAddress.Loopback, 179), new BgpOpenMessage(64512, 0, 1, []), 64513, stop.Token);
+            try
+            {
+                byte[] buffer = new byte[4096];
+                for (int session = 0; session < 2; session++)
+                {
+                    using var client = new TcpClient(AddressFamily.InterNetwork);
+                    await client.ConnectAsync(local.LocalEndPoint, token);
+                    using var stream = client.GetStream();
+                    await ExpectFrameAsync(stream, 1, buffer, token);
+                    await SendOpenAsync(stream, buffer, 0, token);
+                    await ExpectFrameAsync(stream, 4, buffer, token);
+                    await BgpMessageWriter.WriteAsync(stream, 4, buffer, 0, token);
+
+                    var first = await ExpectFrameAsync(stream, 2, buffer, token);
+                    Assert.Equal(Convert.FromHexString("00000014400101004002060202FC00FBF0400304C000020119CB00710019CB007180"), buffer[19..first.Length]);
+                    var second = await ExpectFrameAsync(stream, 2, buffer, token);
+                    Assert.Equal(Convert.FromHexString("00000012400101004002040201FC01400304C000020218C63364"), buffer[19..second.Length]);
+                    client.Client.Shutdown(SocketShutdown.Send);
+                    Assert.Null(await BgpMessageReader.ReadAsync(stream, buffer, token));
+                }
+            }
+            finally
+            {
+                await stop.CancelAsync();
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                {
+                    return run.WaitAsync(token);
+                });
+            }
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    /// <summary>
     /// Advertises a prefix after confirmation, then receives the peer's withdrawal after the finite source ends.
     /// </summary>
     [Fact]

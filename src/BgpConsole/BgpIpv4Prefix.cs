@@ -28,6 +28,11 @@ public readonly record struct BgpIpv4Prefix
     public byte Length { get; }
 
     /// <summary>
+    /// Gets the space this prefix occupies in the NLRI section.
+    /// </summary>
+    internal int EncodedLength => WireSize(Length);
+
+    /// <summary>
     /// Reads one prefix without consuming the following prefix.
     /// </summary>
     /// <param name="source">Wire bytes starting with a prefix length.</param>

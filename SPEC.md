@@ -32,8 +32,35 @@ optional output file records what the neighbor advertises back.
    skip dump formatting and disk writes. Surface output failures rather than
    silently losing records.
 
-The exact file syntax, CLI spelling, and batching strategy are implementation
-decisions. Use public BGP specifications and original fixtures; no internal
+## Initial route CSV
+
+Use UTF-8, the exact header below, and one IPv4 announcement per subsequent line:
+
+```csv
+prefix,next_hop,as_path,origin
+203.0.113.0/25,192.0.2.1,64512 64496,igp
+203.0.113.128/25,192.0.2.1,64512 64496,igp
+198.51.100.0/24,192.0.2.2,64513,igp
+```
+
+Use four dotted-decimal octets without leading zeros. Prefixes must have no
+host bits set. `as_path` is a space-separated sequence of ASNs (1-65535),
+leftmost first; an empty field means an empty path. No AS is added implicitly.
+`origin` is `igp`, `egp`, or `incomplete`. Surrounding whitespace and optional
+double quotes around a field are allowed. Embedded commas, quotes, multiline
+fields, comments, and blank records are not supported. Header-only files are
+valid. The reader streams in order, preserves duplicates, and stops on the
+first invalid record with the file, physical row, and column in the error.
+
+To advertise a CSV through the session API, configure `OutboundUpdates` with
+`new BgpRouteFileSource(path).ReadUpdatesAsync`. Each established session opens
+the file from row one. Consecutive rows with identical origin, ordered AS path,
+and next hop share a frame up to the 4096-byte limit. End of file flushes the
+last batch without disconnecting the peer or implicitly sending End-of-RIB.
+An error partway through a load cannot retract frames already sent.
+
+CLI spelling is an implementation decision.
+Use public BGP specifications and original fixtures; no internal
 libraries, source, or lab configuration are prerequisites.
 
 ## How we will judge it

@@ -33,6 +33,16 @@ public enum BgpPathAttributeType : byte
 public readonly record struct BgpPathAttribute(BgpPathAttributeFlags Flags, BgpPathAttributeType Type, ReadOnlyMemory<byte> Value)
 {
     /// <summary>
+    /// Gets the encoded length including the flags, type and length field.
+    /// </summary>
+    internal int EncodedLength => Value.Length + (UsesExtendedLength ? 4 : 3);
+
+    /// <summary>
+    /// Gets whether the wire length occupies two octets.
+    /// </summary>
+    private bool UsesExtendedLength => Value.Length > byte.MaxValue || (Flags & BgpPathAttributeFlags.ExtendedLength) != 0;
+
+    /// <summary>
     /// Reads one attribute without copying its value.
     /// </summary>
     /// <param name="source">Remaining bytes of the UPDATE's path attributes section, excluding NLRI.
@@ -73,7 +83,7 @@ public readonly record struct BgpPathAttribute(BgpPathAttributeFlags Flags, BgpP
     public int Write(Span<byte> destination)
     {
         ArgumentOutOfRangeException.ThrowIfGreaterThan(Value.Length, ushort.MaxValue);
-        bool extended = Value.Length > byte.MaxValue || (Flags & BgpPathAttributeFlags.ExtendedLength) != 0;
+        bool extended = UsesExtendedLength;
         int headerSize = extended ? 4 : 3;
         int size = headerSize + Value.Length;
         if (destination.Length < size)
