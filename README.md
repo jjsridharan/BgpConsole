@@ -48,8 +48,11 @@ A header-only CSV is a successful empty load. A failed load does not trigger
 automatic EOR. Disconnect cancels pending delays; reconnect starts a fresh replay.
 
 Received markers are reported on stderr, not as route rows in `--output`. The
-wire markers have no path IDs even when ADD-PATH is active. EOR does not by
-itself enable graceful restart or stale-route retention.
+wire markers have no path IDs even when ADD-PATH is active. **BgpConsole
+supports sending and receiving End-of-RIB (EOR), but does not support Graceful
+Restart (GR) or Long-Lived Graceful Restart (LLGR).** It does not advertise
+either restart capability or retain stale routes as a helper. Use it to verify
+replay and EOR ordering, not forwarding continuity during an outage.
 
 ### Multiple paths to the same prefix (RFC 7911)
 
