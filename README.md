@@ -33,7 +33,7 @@ to skip dump decoding, formatting, and file writes.
 | `listenPort`, `peerPort` | Default 179. Local port 0 lets the OS allocate a port. |
 | `holdTimeSeconds` | Default 90. Zero disables hold and keepalive timers; otherwise at least 3. |
 | `passive` | Default false. True accepts inbound TCP only, including after a disconnect. |
-| `capabilities` | Optional array: `ipv4-unicast`, `ipv6-unicast`, or both. Default `[]`. IPv4 CSV routes use classic NLRI. ADD-PATH, four-octet AS and arbitrary capability codes are not supported. |
+| `capabilities` | Optional array: `ipv4-unicast`, `ipv6-unicast`, `extended-next-hop`. Default `[]`. `extended-next-hop` requires `ipv4-unicast`. ADD-PATH, four-octet AS and arbitrary capability codes are not supported. |
 
 ### IPv6 unicast
 
@@ -47,7 +47,19 @@ continues sending IPv4. Negotiation starts afresh on reconnect.
 The receive dump decodes MP_REACH and MP_UNREACH (including a 32-byte
 global/link-local next-hop pair). The session API can send explicit IPv6
 withdrawals using `BgpIpv6Unicast.Encode(prefixes)`; CSV remains announcements
-only. IPv4 NLRI with an IPv6 next hop (Extended Next Hop) is not implemented.
+only.
+
+### IPv4 prefixes with IPv6 next hops
+
+For bidirectional exchange, set `"capabilities": ["ipv4-unicast", "extended-next-hop"]`
+on both peers. A row such as `198.51.100.0/24,2001:db8::1,64512,igp` now sends
+IPv4 NLRI (AFI 1, SAFI 1) inside MP_REACH with a 16-byte IPv6 next hop. The
+TCP transport may be IPv4 or IPv6; native `ipv6-unicast` is not required.
+MP IPv4 must be mutual. Extended Next Hop is **directional**: the receiver
+must advertise capability 5 with tuple `(1, 1, 2)`. If the peer does not,
+the sender skips those batches rather than silently changing the next hop.
+Classic IPv4 rows still use NEXT_HOP and the trailing NLRI. IPv4 MP_UNREACH
+withdrawals have no next hop and need only the negotiated MP IPv4 family.
 
 Use `--help` for syntax. Status and errors go to stderr. After the CSV ends,
 the session stays connected. If the peer disconnects, BgpConsole can reconnect

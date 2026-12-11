@@ -14,24 +14,6 @@ public sealed record BgpUpdateMessage(IReadOnlyList<BgpIpv4Prefix> Withdrawn,
     IReadOnlyList<BgpPathAttribute> Attributes, IReadOnlyList<BgpIpv4Prefix> Announced)
 {
     /// <summary>
-    /// Identifies IPv6-unicast MP advertisements, withdrawals and EOR without decoding their NLRI.
-    /// </summary>
-    internal bool HasIpv6Unicast
-    {
-        get
-        {
-            foreach (var attribute in Attributes)
-            {
-                if (attribute.IsIpv6Unicast)
-                {
-                    return true;
-                }
-            }
-            return false;
-        }
-    }
-
-    /// <summary>
     /// Maximum payload after the common header in a standard message.
     /// </summary>
     private const int MaxPayload = BgpMessageHeader.MaxLength - BgpMessageHeader.Size;

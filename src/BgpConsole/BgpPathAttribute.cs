@@ -41,6 +41,12 @@ public readonly record struct BgpPathAttribute(BgpPathAttributeFlags Flags, BgpP
         Value.Span.StartsWith((ReadOnlySpan<byte>)[0, 2, 1]);
 
     /// <summary>
+    /// Whether this MP attribute carries IPv4 unicast NLRI.
+    /// </summary>
+    internal bool IsIpv4Unicast => Type is BgpPathAttributeType.MpReach or BgpPathAttributeType.MpUnreach &&
+        Value.Span.StartsWith((ReadOnlySpan<byte>)[0, 1, 1]);
+
+    /// <summary>
     /// Gets the encoded length including the flags, type and length field.
     /// </summary>
     internal int EncodedLength => Value.Length + (UsesExtendedLength ? 4 : 3);

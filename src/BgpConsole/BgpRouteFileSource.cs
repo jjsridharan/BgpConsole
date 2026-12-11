@@ -20,25 +20,27 @@ public sealed class BgpRouteFileSource(string path)
         BgpRoute previous = default;
         BgpPathAttribute[] attributes = [];
         List<BgpIpv4Prefix> prefixes = [];
-        List<IPNetwork> ipv6Prefixes = [];
+        List<IPNetwork> mpPrefixes = [];
         IPAddress? ipv6Hop = null;
         int mpLength = 21;
         int baseSize = 0;
         int size = 0;
         int row = 1;
-        await foreach (var (route, v6) in BgpRouteCsvReader.ReadAnnouncementsAsync(path, cancellationToken))
+        await foreach (var (route, mp) in BgpRouteCsvReader.ReadAnnouncementsAsync(path, cancellationToken))
         {
             row++;
-            bool changed = attributes.Length == 0 || !Equals(ipv6Hop, v6?.NextHop) || route.NextHop != previous.NextHop || route.Origin != previous.Origin ||
+            bool changed = attributes.Length == 0 || !Equals(ipv6Hop, mp?.NextHop) ||
+                (mpPrefixes.Count != 0 && mpPrefixes[0].BaseAddress.AddressFamily != mp?.Prefix.BaseAddress.AddressFamily) ||
+                route.NextHop != previous.NextHop || route.Origin != previous.Origin ||
                 !route.AsPath.Span.SequenceEqual(previous.AsPath.Span);
-            int prefixSize = v6 is { } entry ? 1 + (entry.Prefix.PrefixLength + 7) / 8 : route.Prefix.EncodedLength;
-            bool extendsHeader = v6.HasValue && mpLength <= 255 && mpLength + prefixSize > 255;
-            if ((prefixes.Count != 0 || ipv6Prefixes.Count != 0) &&
+            int prefixSize = mp is { } entry ? 1 + (entry.Prefix.PrefixLength + 7) / 8 : route.Prefix.EncodedLength;
+            bool extendsHeader = mp.HasValue && mpLength <= 255 && mpLength + prefixSize > 255;
+            if ((prefixes.Count != 0 || mpPrefixes.Count != 0) &&
                 (changed || size + prefixSize + (extendsHeader ? 1 : 0) > BgpMessageHeader.MaxLength))
             {
                 yield return FinishBatch();
                 prefixes = [];
-                ipv6Prefixes = [];
+                mpPrefixes = [];
                 mpLength = 21;
                 size = baseSize;
             }
@@ -51,7 +53,7 @@ public sealed class BgpRouteFileSource(string path)
                     throw new InvalidDataException($"{path}: row {row}: AS path exceeds the standard UPDATE size.");
                 }
 
-                ipv6Hop = v6?.NextHop;
+                ipv6Hop = mp?.NextHop;
                 attributes = EncodeAttributes(route, ipv6Hop is null);
                 baseSize = BgpMessageHeader.Size + 4 + (ipv6Hop is null ? 0 : 3 + mpLength);
                 foreach (var attribute in attributes)
@@ -64,14 +66,14 @@ public sealed class BgpRouteFileSource(string path)
             }
 
             size += prefixSize;
-            if (v6 is { } ipv6)
+            if (mp is { } network)
             {
                 if (mpLength <= 255 && mpLength + prefixSize > 255)
                 {
                     size++;
                 }
                 mpLength += prefixSize;
-                ipv6Prefixes.Add(ipv6.Prefix);
+                mpPrefixes.Add(network.Prefix);
             }
             else
             {
@@ -84,15 +86,20 @@ public sealed class BgpRouteFileSource(string path)
 
         }
 
-        if (prefixes.Count != 0 || ipv6Prefixes.Count != 0)
+        if (prefixes.Count != 0 || mpPrefixes.Count != 0)
         {
             yield return FinishBatch();
         }
 
         BgpUpdateMessage FinishBatch()
         {
-            return ipv6Hop is null ? new([], attributes, prefixes)
-                : new([], [BgpIpv6Unicast.Encode(ipv6Prefixes, ipv6Hop), .. attributes], []);
+            if (ipv6Hop is null)
+            {
+                return new([], attributes, prefixes);
+            }
+            var reach = mpPrefixes[0].BaseAddress.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork
+                ? BgpIpv6Unicast.EncodeIpv4(mpPrefixes, ipv6Hop) : BgpIpv6Unicast.Encode(mpPrefixes, ipv6Hop);
+            return new([], [reach, .. attributes], []);
         }
     }
 

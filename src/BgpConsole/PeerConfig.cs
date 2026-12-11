@@ -72,12 +72,17 @@ internal sealed record PeerConfig(string LocalAddress, string PeerAddress, ushor
         HashSet<string> seen = [];
         foreach (string name in Capabilities ?? [])
         {
-            if (name is not ("ipv4-unicast" or "ipv6-unicast") || !seen.Add(name))
+            if (name is not ("ipv4-unicast" or "ipv6-unicast" or "extended-next-hop") || !seen.Add(name))
             {
-                throw new InvalidDataException($"Unsupported or duplicate capability '{name}'. Supported: ipv4-unicast, ipv6-unicast.");
+                throw new InvalidDataException($"Unsupported or duplicate capability '{name}'. Supported: ipv4-unicast, ipv6-unicast, extended-next-hop.");
             }
 
-            capabilities.Add(new BgpCapability(1, new byte[] { 0, name == "ipv4-unicast" ? (byte)1 : (byte)2, 0, 1 }));
+            capabilities.Add(name == "extended-next-hop" ? new(5, new byte[] { 0, 1, 0, 1, 0, 2 })
+                : new(1, new byte[] { 0, name == "ipv4-unicast" ? (byte)1 : (byte)2, 0, 1 }));
+        }
+        if (seen.Contains("extended-next-hop") && !seen.Contains("ipv4-unicast"))
+        {
+            throw new InvalidDataException("extended-next-hop requires ipv4-unicast (MP IPv4 NLRI).");
         }
 
         return (new(local, ListenPort), new(peer, PeerPort),

@@ -11,15 +11,19 @@ namespace BgpConsole.Tests;
 public sealed class CliTests
 {
     /// <summary>
-    /// Checks the CSV sender, OPEN capability intersection and received IPv6 dump on a real CLI connection.
+    /// Checks native IPv6 and directional extended next-hop permissions on a real CLI connection.
     /// </summary>
-    /// <param name="localV6">Whether the CLI advertises IPv6.</param>
-    /// <param name="remoteV6">Whether the scripted peer advertises IPv6.</param>
+    /// <param name="localOffer">Whether the CLI advertises the capability under test.</param>
+    /// <param name="remoteOffer">Whether the scripted peer advertises the capability under test.</param>
+    /// <param name="extended">Use IPv4 NLRI with an IPv6 next hop instead of native IPv6.</param>
     [Theory]
-    [InlineData(true, true)]
-    [InlineData(true, false)]
-    [InlineData(false, true)]
-    public async Task Ipv6RequiresBothOpens(bool localV6, bool remoteV6)
+    [InlineData(true, true, false)]
+    [InlineData(true, false, false)]
+    [InlineData(false, true, false)]
+    [InlineData(true, true, true)]
+    [InlineData(true, false, true)]
+    [InlineData(false, true, true)]
+    public async Task HonorsMpCapabilityDirection(bool localOffer, bool remoteOffer, bool extended)
     {
         using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         var token = limit.Token;
@@ -30,13 +34,16 @@ public sealed class CliTests
         string dump = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.csv");
         try
         {
+            string prefix = extended ? "198.51.100.0/24" : "2001:db8:1::/48";
+            string[] names = extended ? (localOffer ? ["ipv4-unicast", "extended-next-hop"] : ["ipv4-unicast"])
+                : (localOffer ? ["ipv6-unicast"] : []);
             await File.WriteAllTextAsync(config, JsonSerializer.Serialize(new
             {
                 localAddress = "127.0.0.1", peerAddress = "127.0.0.1", listenPort = 0,
                 peerPort = ((IPEndPoint)peer.LocalEndpoint).Port, localAs = 64512, peerAs = 64513,
-                routerId = "192.0.2.1", capabilities = localV6 ? new[] { "ipv6-unicast" } : Array.Empty<string>(),
+                routerId = "192.0.2.1", capabilities = names,
             }), token);
-            await File.WriteAllTextAsync(routes, "prefix,next_hop,as_path,origin\n2001:db8:1::/48,2001:db8::1,64512,igp\n203.0.113.0/24,192.0.2.1,64512,igp", token);
+            await File.WriteAllTextAsync(routes, $"prefix,next_hop,as_path,origin\n{prefix},2001:db8::1,64512,igp\n203.0.113.0/24,192.0.2.1,64512,igp", token);
             using var process = Start("--config", config, "--routes", routes, "--output", dump);
             try
             {
@@ -44,28 +51,45 @@ public sealed class CliTests
                 using var stream = client.GetStream();
                 byte[] buffer = new byte[4096];
                 var open = await BgpMessageReader.ReadAsync(stream, buffer, token);
-                Assert.Equal(new BgpMessageHeader((ushort)(localV6 ? 37 : 29), 1), open);
-                if (localV6)
-                {
-                    Assert.Equal(Convert.FromHexString("0206010400020001"), buffer[29..37]);
-                }
+                var options = Convert.FromHexString(extended ? (localOffer ? "020E0104000100010506000100010002" : "0206010400010001")
+                    : (localOffer ? "0206010400020001" : ""));
+                Assert.Equal(new BgpMessageHeader((ushort)(29 + options.Length), 1), open);
+                Assert.Equal(options, buffer[29..(29 + options.Length)]);
 
-                var capabilities = remoteV6 ? new[] { new BgpCapability(1, new byte[] { 0, 2, 0, 1 }) } : [];
+                List<BgpCapability> capabilities = [];
+                if (extended || remoteOffer)
+                {
+                    capabilities.Add(new(1, new byte[] { 0, extended ? (byte)1 : (byte)2, 0, 1 }));
+                }
+                if (extended && remoteOffer)
+                {
+                    // The required RFC 8950 tuple need not be first in the capability.
+                    capabilities.Add(new(5, Convert.FromHexString("000100020002000100010002")));
+                }
                 int size = new BgpOpenMessage(64513, 0, 2, capabilities).Write(buffer.AsSpan(19));
                 await BgpMessageWriter.WriteAsync(stream, 1, buffer, size, token);
                 Assert.Equal(new BgpMessageHeader(19, 4), await BgpMessageReader.ReadAsync(stream, buffer, token));
                 await BgpMessageWriter.WriteAsync(stream, 4, buffer, 0, token);
 
-                if (localV6 && remoteV6)
+                bool sends = extended ? remoteOffer : localOffer && remoteOffer;
+                bool receives = extended ? localOffer : localOffer && remoteOffer;
+                byte[] expected = Convert.FromHexString(extended
+                    ? "00000027800E190001011020010DB80000000000000000000000010018C63364400101004002040201FC00"
+                    : "0000002A800E1C0002011020010DB8000000000000000000000001003020010DB80001400101004002040201FC00");
+                if (sends)
                 {
-                    byte[] expected = Convert.FromHexString("0000002A800E1C0002011020010DB8000000000000000000000001003020010DB80001400101004002040201FC00");
                     Assert.Equal(new BgpMessageHeader((ushort)(19 + expected.Length), 2), await BgpMessageReader.ReadAsync(stream, buffer, token));
                     Assert.Equal(expected, buffer[19..(19 + expected.Length)]);
+                }
+                if (receives)
+                {
+                    expected.CopyTo(buffer, 19);
                     await BgpMessageWriter.WriteAsync(stream, 2, buffer, expected.Length, token);
 
-                    var withdrawal = new BgpUpdateMessage([], [BgpIpv6Unicast.Encode([IPNetwork.Parse("2001:db8:1::/48")])], []);
+                    var withdrawal = new BgpUpdateMessage([], [extended ? BgpIpv6Unicast.EncodeIpv4([IPNetwork.Parse(prefix)])
+                        : BgpIpv6Unicast.Encode([IPNetwork.Parse(prefix)])], []);
                     size = withdrawal.Write(buffer.AsSpan(19));
-                    Assert.Equal(Convert.FromHexString("0000000D800F0A0002013020010DB80001"), buffer[19..(19 + size)]);
+                    Assert.Equal(Convert.FromHexString(extended ? "0000000A800F0700010118C63364" : "0000000D800F0A0002013020010DB80001"), buffer[19..(19 + size)]);
                     await BgpMessageWriter.WriteAsync(stream, 2, buffer, size, token);
                 }
 
@@ -74,11 +98,11 @@ public sealed class CliTests
                 Assert.Null(await BgpMessageReader.ReadAsync(stream, buffer, token));
                 using var csv = new StreamReader(new FileStream(dump, FileMode.Open, FileAccess.Read, FileShare.ReadWrite));
                 var lines = (await csv.ReadToEndAsync(token)).Split(Environment.NewLine, StringSplitOptions.RemoveEmptyEntries);
-                Assert.Equal(localV6 && remoteV6 ? 3 : 1, lines.Length);
-                if (localV6 && remoteV6)
+                Assert.Equal(receives ? 3 : 1, lines.Length);
+                if (receives)
                 {
-                    Assert.StartsWith("127.0.0.1,announce,2001:db8:1::/48,2001:db8::1,64512,igp,", lines[1]);
-                    Assert.Equal("127.0.0.1,withdraw,2001:db8:1::/48,,,,", lines[2]);
+                    Assert.StartsWith($"127.0.0.1,announce,{prefix},2001:db8::1,64512,igp,", lines[1]);
+                    Assert.Equal($"127.0.0.1,withdraw,{prefix},,,,", lines[2]);
                 }
 
                 // End via the CLI's fatal input path so its buffered file writer closes normally.

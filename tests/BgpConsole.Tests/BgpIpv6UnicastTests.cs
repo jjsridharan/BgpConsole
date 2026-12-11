@@ -8,6 +8,18 @@ namespace BgpConsole.Tests;
 public sealed class BgpIpv6UnicastTests
 {
     /// <summary>
+    /// A global plus link-local next hop does not change the NLRI width from IPv4 to IPv6.
+    /// </summary>
+    [Fact]
+    public void ReadsIpv4NlriWithTwoIpv6NextHops()
+    {
+        var wire = Convert.FromHexString("0001012020010DB8000000000000000000000001FE8000000000000000000000000000010019CB0071FF");
+        var (hops, prefixes) = BgpIpv6Unicast.DecodeIpv4(new(BgpPathAttributeFlags.Optional, BgpPathAttributeType.MpReach, wire));
+        Assert.Equal(new[] { IPAddress.Parse("2001:db8::1"), IPAddress.Parse("fe80::1") }, hops);
+        Assert.Equal(IPNetwork.Parse("203.0.113.128/25"), Assert.Single(prefixes));
+    }
+
+    /// <summary>
     /// A partially filled final prefix octet is masked, and both IPv6 next hops survive decoding.
     /// </summary>
     [Fact]

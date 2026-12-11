@@ -16,21 +16,7 @@ public static class BgpIpv6Unicast
     /// <returns>Whether IPv6 unicast is usable on this session.</returns>
     public static bool Negotiated(BgpOpenMessage local, BgpOpenMessage peer)
     {
-        return Offers(local) && Offers(peer);
-
-        static bool Offers(BgpOpenMessage open)
-        {
-            foreach (var cap in open.Capabilities)
-            {
-                var bytes = cap.Value.Span;
-                if (cap.Code == 1 && bytes.Length == 4 && bytes[0] == 0 && bytes[1] == 2 && bytes[3] == 1)
-                {
-                    return true;
-                }
-            }
-
-            return false;
-        }
+        return BgpMpCapabilities.OffersFamily(local, 2) && BgpMpCapabilities.OffersFamily(peer, 2);
     }
 
     /// <summary>
@@ -42,6 +28,29 @@ public static class BgpIpv6Unicast
     /// <returns>An optional, non-transitive path attribute.</returns>
     public static BgpPathAttribute Encode(IReadOnlyList<IPNetwork> prefixes, IPAddress? nextHop = null)
     {
+        return EncodeFamily(2, prefixes, nextHop);
+    }
+
+    /// <summary>
+    /// Encodes IPv4 NLRI with an IPv6 next hop, or IPv4 MP_UNREACH when no next hop is supplied.
+    /// </summary>
+    /// <param name="prefixes">IPv4 networks in wire order.</param>
+    /// <param name="nextHop">IPv6 next hop, or null for withdrawal.</param>
+    /// <returns>The IPv4-unicast MP attribute.</returns>
+    public static BgpPathAttribute EncodeIpv4(IReadOnlyList<IPNetwork> prefixes, IPAddress? nextHop = null)
+    {
+        return EncodeFamily(1, prefixes, nextHop);
+    }
+
+    /// <summary>
+    /// Writes MP NLRI at the prefix family's width, independent of next-hop width.
+    /// </summary>
+    /// <param name="afi">NLRI address family (1 or 2).</param>
+    /// <param name="prefixes">Networks of that family.</param>
+    /// <param name="nextHop">IPv6 next hop or null.</param>
+    /// <returns>Encoded attribute.</returns>
+    private static BgpPathAttribute EncodeFamily(byte afi, IReadOnlyList<IPNetwork> prefixes, IPAddress? nextHop)
+    {
         if (nextHop is not null && nextHop.AddressFamily != AddressFamily.InterNetworkV6)
         {
             throw new ArgumentException("Expected an IPv6 next hop.", nameof(nextHop));
@@ -50,15 +59,15 @@ public static class BgpIpv6Unicast
         int size = nextHop is null ? 3 : 21;
         foreach (var prefix in prefixes)
         {
-            if (prefix.BaseAddress.AddressFamily != AddressFamily.InterNetworkV6)
+            if (prefix.BaseAddress.AddressFamily != (afi == 1 ? AddressFamily.InterNetwork : AddressFamily.InterNetworkV6))
             {
-                throw new ArgumentException("Expected an IPv6 network.", nameof(prefixes));
+                throw new ArgumentException($"Prefix does not match MP NLRI AFI {afi}.", nameof(prefixes));
             }
             size = checked(size + 1 + (prefix.PrefixLength + 7) / 8);
         }
 
         byte[] value = new byte[size];
-        value[1] = 2;
+        value[1] = afi;
         value[2] = 1;
         int offset = 3;
         if (nextHop is not null)
@@ -89,24 +98,45 @@ public static class BgpIpv6Unicast
     /// <returns>Advertised next hops and prefixes. Withdrawals have no next hops.</returns>
     public static (IPAddress[] NextHops, List<IPNetwork> Prefixes) Decode(BgpPathAttribute attribute)
     {
+        return DecodeFamily(attribute, 2);
+    }
+
+    /// <summary>
+    /// Reads MP IPv4 NLRI, including announcements with IPv6 next hops and withdrawals without any next hop.
+    /// </summary>
+    /// <param name="attribute">An IPv4-unicast MP attribute.</param>
+    /// <returns>Next hops and IPv4 prefixes.</returns>
+    public static (IPAddress[] NextHops, List<IPNetwork> Prefixes) DecodeIpv4(BgpPathAttribute attribute)
+    {
+        return DecodeFamily(attribute, 1);
+    }
+
+    /// <summary>
+    /// Decodes one specified unicast NLRI family with the advertised next-hop width.
+    /// </summary>
+    /// <param name="attribute">Bounded attribute envelope.</param>
+    /// <param name="afi">Expected NLRI address family.</param>
+    /// <returns>Next hops and networks in wire order.</returns>
+    private static (IPAddress[] NextHops, List<IPNetwork> Prefixes) DecodeFamily(BgpPathAttribute attribute, byte afi)
+    {
         var data = attribute.Value.Span;
         if (attribute.Type is not (BgpPathAttributeType.MpReach or BgpPathAttributeType.MpUnreach) ||
             (attribute.Flags & (BgpPathAttributeFlags.Optional | BgpPathAttributeFlags.Transitive | BgpPathAttributeFlags.Partial)) != BgpPathAttributeFlags.Optional ||
-            data.Length < 3 || data[0] != 0 || data[1] != 2 || data[2] != 1)
+            data.Length < 3 || data[0] != 0 || data[1] != afi || data[2] != 1)
         {
-            throw new InvalidDataException("Expected IPv6-unicast MP_REACH or MP_UNREACH.");
+            throw new InvalidDataException($"Expected MP_REACH or MP_UNREACH for AFI {afi}, SAFI 1.");
         }
 
         data = data[3..];
         IPAddress[] hops = [];
         if (attribute.Type == BgpPathAttributeType.MpReach)
         {
-            if (data.Length < 1 || data[0] is not (16 or 32) || data.Length < 2 + data[0])
+            if (data.Length < 1 || (data[0] is not (16 or 32) && !(afi == 1 && data[0] == 4)) || data.Length < 2 + data[0])
             {
-                throw new InvalidDataException("Invalid MP_REACH IPv6 next-hop length.");
+                throw new InvalidDataException("Invalid MP_REACH next-hop length.");
             }
 
-            hops = data[0] == 16 ? [new(data.Slice(1, 16))] : [new(data.Slice(1, 16)), new(data.Slice(17, 16))];
+            hops = data[0] == 32 ? [new(data.Slice(1, 16)), new(data.Slice(17, 16))] : [new(data.Slice(1, data[0]))];
             data = data[(2 + data[0])..];
         }
 
@@ -116,9 +146,9 @@ public static class BgpIpv6Unicast
         {
             int bits = data[0];
             int count = (bits + 7) / 8;
-            if (bits > 128 || data.Length < 1 + count)
+            if (bits > (afi == 1 ? 32 : 128) || data.Length < 1 + count)
             {
-                throw new InvalidDataException("Invalid IPv6 NLRI length.");
+                throw new InvalidDataException($"Invalid NLRI length for AFI {afi}.");
             }
 
             address.Clear();
@@ -128,7 +158,7 @@ public static class BgpIpv6Unicast
                 address[count - 1] &= (byte)(0xff << (8 - bits % 8));
             }
 
-            prefixes.Add(new IPNetwork(new IPAddress(address), bits));
+            prefixes.Add(new IPNetwork(new IPAddress(afi == 1 ? address[..4] : address), bits));
             data = data[(1 + count)..];
         }
 

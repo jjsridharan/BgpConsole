@@ -31,12 +31,12 @@ internal static class BgpReceivedRouteCsv
         string mpHop = "";
         foreach (var attr in update.Attributes)
         {
-            if (!attr.IsIpv6Unicast)
+            if (!attr.IsIpv6Unicast && !attr.IsIpv4Unicast)
             {
                 continue;
             }
 
-            var (hops, networks) = BgpIpv6Unicast.Decode(attr);
+            var (hops, networks) = attr.IsIpv4Unicast ? BgpIpv6Unicast.DecodeIpv4(attr) : BgpIpv6Unicast.Decode(attr);
             if (attr.Type == BgpPathAttributeType.MpUnreach)
             {
                 foreach (var network in networks)

@@ -43,7 +43,10 @@ prefix,next_hop,as_path,origin
 198.51.100.0/24,192.0.2.2,64513,igp
 ```
 
-IPv4 uses four dotted-decimal octets without leading zeros. Native IPv6 rows
+IPv4 uses four dotted-decimal octets without leading zeros. IPv4 routes may
+use IPv6 next hops under RFC 8950 when both OPENs advertise MP IPv4 unicast
+and the receiving speaker advertises the IPv4/unicast/IPv6 capability tuple.
+Native IPv6 rows
 use an IPv6 CIDR and IPv6 next hop; their MP-BGP family must be negotiated by
 both OPENs before transmission. IPv4 and IPv6 rows may share a file.
 Prefixes must have no
