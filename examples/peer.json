@@ -1,0 +1,12 @@
+{
+  "localAddress": "127.0.0.1",
+  "listenPort": 1179,
+  "peerAddress": "127.0.0.1",
+  "peerPort": 2179,
+  "localAs": 64512,
+  "peerAs": 64513,
+  "routerId": "192.0.2.1",
+  "holdTimeSeconds": 90,
+  "passive": false,
+  "capabilities": []
+}
