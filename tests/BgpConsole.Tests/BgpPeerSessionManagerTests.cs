@@ -11,6 +11,60 @@ namespace BgpConsole.Tests;
 public sealed class BgpPeerSessionManagerTests
 {
     /// <summary>
+    /// Advertises a prefix after confirmation, then receives the peer's withdrawal after the finite source ends.
+    /// </summary>
+    [Fact]
+    public async Task EstablishedSessionExchangesIpv4Updates()
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var token = limit.Token;
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(token);
+        using var local = new BgpTcpListener(new IPEndPoint(IPAddress.Loopback, 0));
+        var queue = Channel.CreateUnbounded<BgpUpdateMessage>();
+        byte[] announcement = Convert.FromHexString("00000012400101004002040201FC00400304C000020118CB0071");
+        queue.Writer.TryWrite(BgpUpdateMessage.Read(announcement));
+        queue.Writer.Complete();
+        var manager = new BgpPeerSessionManager
+        {
+            Passive = true,
+            OutboundUpdates = queue.Reader.ReadAllAsync,
+        };
+        var withdrawn = new TaskCompletionSource<BgpIpv4Prefix>(TaskCreationOptions.RunContinuationsAsynchronously);
+        manager.Ipv4UpdateReceived += update =>
+        {
+            withdrawn.TrySetResult(update.Withdrawn.Single());
+        };
+        var run = manager.RunAsync(local, new IPEndPoint(IPAddress.Loopback, 179),
+            new BgpOpenMessage(64512, 0, 1, []), 64513, stop.Token);
+        try
+        {
+            using var client = new TcpClient(AddressFamily.InterNetwork);
+            await client.ConnectAsync(local.LocalEndPoint, token);
+            using var stream = client.GetStream();
+            byte[] buffer = new byte[4096];
+            await ExpectFrameAsync(stream, 1, buffer, token);
+            await SendOpenAsync(stream, buffer, 0, token);
+            await ExpectFrameAsync(stream, 4, buffer, token);
+            await BgpMessageWriter.WriteAsync(stream, 4, buffer, 0, token);
+            var header = await ExpectFrameAsync(stream, 2, buffer, token);
+            Assert.Equal(announcement, buffer[19..header.Length]);
+
+            byte[] withdrawal = Convert.FromHexString("000418C633640000");
+            withdrawal.CopyTo(buffer, BgpMessageHeader.Size);
+            await BgpMessageWriter.WriteAsync(stream, 2, buffer, withdrawal.Length, token);
+            Assert.Equal(new BgpIpv4Prefix(0xc6336400, 24), await withdrawn.Task.WaitAsync(token));
+        }
+        finally
+        {
+            await stop.CancelAsync();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            {
+                return run.WaitAsync(token);
+            });
+        }
+    }
+
+    /// <summary>
     /// A passive peer accepts successive inbound sessions without dialing the reachable remote listener.
     /// </summary>
     [Fact]

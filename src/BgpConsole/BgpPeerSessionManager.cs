@@ -60,6 +60,18 @@ public sealed class BgpPeerSessionManager
     public event Action<ReadOnlyMemory<byte>>? UpdateReceived;
 
     /// <summary>
+    /// Supplies outbound IPv4 updates for each newly established session. A finite source leaves
+    /// the session connected after its last update. Producers must honor session cancellation.
+    /// </summary>
+    public Func<CancellationToken, IAsyncEnumerable<BgpUpdateMessage>>? OutboundUpdates { get; init; }
+
+    /// <summary>
+    /// Reports decoded IPv4 updates synchronously. Attribute values borrow the receive buffer
+    /// and must be copied if retained after the callback returns.
+    /// </summary>
+    public event Action<BgpUpdateMessage>? Ipv4UpdateReceived;
+
+    /// <summary>
     /// Runs until canceled. The manager owns the listener for this run and closes it on exit.
     /// </summary>
     /// <param name="listener">Bound local endpoint; its address is also used for outbound connections.</param>
@@ -284,23 +296,33 @@ public sealed class BgpPeerSessionManager
         var hold = holdSeconds == 0 ? Timeout.InfiniteTimeSpan : TimeSpan.FromSeconds(holdSeconds);
         using var expired = new CancellationTokenSource();
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(token, expired.Token);
+        using var writeGate = new SemaphoreSlim(1, 1);
         await using var timer = clock.CreateTimer(_ =>
         {
             expired.Cancel();
         }, null, hold, Timeout.InfiniteTimeSpan);
         Task reader = ReceiveAsync();
         Task writer = KeepaliveAsync();
+        Task? advertisements = null;
         try
         {
             try
             {
                 Established?.Invoke(peer, outbound);
-                await Task.WhenAny(reader, writer);
+                if (OutboundUpdates is { } source)
+                {
+                    advertisements = SendUpdatesAsync(source);
+                    await Task.WhenAny(reader, writer, advertisements);
+                }
+                else
+                {
+                    await Task.WhenAny(reader, writer);
+                }
             }
             finally
             {
                 await stop.CancelAsync();
-                await Task.WhenAll(reader, writer);
+                await Task.WhenAll(reader, writer, advertisements ?? Task.CompletedTask);
             }
         }
         catch (OperationCanceledException) when (expired.IsCancellationRequested && !token.IsCancellationRequested)
@@ -335,6 +357,7 @@ public sealed class BgpPeerSessionManager
 
                 if (type == BgpMessageType.Update)
                 {
+                    Ipv4UpdateReceived?.Invoke(BgpUpdateMessage.Read(payload));
                     UpdateReceived?.Invoke(payload);
                 }
             }
@@ -347,7 +370,34 @@ public sealed class BgpPeerSessionManager
             while (true)
             {
                 await Task.Delay(interval, clock, stop.Token);
-                await BgpMessageWriter.WriteAsync(stream, (byte)BgpMessageType.Keepalive, buffer, 0, stop.Token);
+                await WriteFrameAsync(BgpMessageType.Keepalive, buffer, 0);
+            }
+        }
+
+        async Task SendUpdatesAsync(Func<CancellationToken, IAsyncEnumerable<BgpUpdateMessage>> source)
+        {
+            byte[] buffer = new byte[BgpMessageHeader.MaxLength];
+            await foreach (var update in source(stop.Token).WithCancellation(stop.Token))
+            {
+                stop.Token.ThrowIfCancellationRequested();
+                int length = update.Write(buffer.AsSpan(BgpMessageHeader.Size));
+                await WriteFrameAsync(BgpMessageType.Update, buffer, length);
+            }
+
+            // Exhausting an input file ends advertising, not receiving or keepalive processing.
+            await Task.Delay(Timeout.InfiniteTimeSpan, stop.Token);
+        }
+
+        async ValueTask WriteFrameAsync(BgpMessageType type, Memory<byte> buffer, int length)
+        {
+            await writeGate.WaitAsync(stop.Token);
+            try
+            {
+                await BgpMessageWriter.WriteAsync(stream, (byte)type, buffer, length, stop.Token);
+            }
+            finally
+            {
+                writeGate.Release();
             }
         }
     }
