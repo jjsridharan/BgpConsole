@@ -13,7 +13,7 @@ internal static class Program
     /// <summary>
     /// Command syntax printed for help and usage errors.
     /// </summary>
-    private const string Usage = "Usage: BgpConsole --config <peer.json> --routes <routes.csv>";
+    private const string Usage = "Usage: BgpConsole --config <peer.json> --routes <routes.csv> [--output <received.csv>]";
 
     /// <summary>
     /// Runs until Ctrl+C, a startup error, or a fatal input failure.
@@ -28,17 +28,26 @@ internal static class Program
             return 0;
         }
 
-        if (args is not [var first, var firstPath, var second, var secondPath] ||
-            (first, second) is not ("--config", "--routes") and not ("--routes", "--config") ||
-            string.IsNullOrWhiteSpace(firstPath) || string.IsNullOrWhiteSpace(secondPath) ||
-            firstPath.StartsWith("--", StringComparison.Ordinal) || secondPath.StartsWith("--", StringComparison.Ordinal))
+        var paths = new Dictionary<string, string>(StringComparer.Ordinal);
+        for (int i = 0; i + 1 < args.Length; i += 2)
+        {
+            if (args[i] is not ("--config" or "--routes" or "--output") ||
+                string.IsNullOrWhiteSpace(args[i + 1]) || args[i + 1].StartsWith("--", StringComparison.Ordinal) ||
+                !paths.TryAdd(args[i], args[i + 1]))
+            {
+                Console.Error.WriteLine(Usage);
+                return 2;
+            }
+        }
+
+        if (args.Length % 2 != 0 || !paths.TryGetValue("--config", out string? configPath) ||
+            !paths.TryGetValue("--routes", out string? routePath))
         {
             Console.Error.WriteLine(Usage);
             return 2;
         }
 
-        string configPath = first == "--config" ? firstPath : secondPath;
-        string routePath = first == "--routes" ? firstPath : secondPath;
+        paths.TryGetValue("--output", out string? outputPath);
         using var stop = new CancellationTokenSource();
         using var trace = new TextWriterTraceListener(Console.Error);
         Trace.Listeners.Add(trace);
@@ -49,6 +58,7 @@ internal static class Program
         };
         Console.CancelKeyPress += cancel;
         Exception? inputError = null;
+        Exception? outputError = null;
         try
         {
             var config = await PeerConfig.LoadAsync(configPath, stop.Token);
@@ -62,6 +72,26 @@ internal static class Program
                 Console.Error.WriteLine($"Established {peer.Address} AS {remote.MyAs} ({(outbound ? "outbound" : "inbound")}).");
             };
             using var listener = new BgpTcpListener(local);
+            using var dump = outputPath is null ? null : new StreamWriter(new FileStream(outputPath, FileMode.CreateNew, FileAccess.Write, FileShare.Read));
+            if (dump is not null)
+            {
+                dump.WriteLine(BgpReceivedRouteCsv.Header);
+                dump.Flush();
+                manager.Ipv4UpdateReceived += update =>
+                {
+                    try
+                    {
+                        BgpReceivedRouteCsv.Write(dump, peer.Address, update);
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                    {
+                        outputError = ex;
+                        stop.Cancel();
+                        throw;
+                    }
+                };
+            }
+
             Console.Error.WriteLine($"Listening on {listener.LocalEndPoint}; peer {peer}; passive={config.Passive}.");
             await manager.RunAsync(listener, peer, open, config.PeerAs, stop.Token);
 
@@ -102,6 +132,12 @@ internal static class Program
         {
             Console.CancelKeyPress -= cancel;
             Trace.Listeners.Remove(trace);
+        }
+
+        if (outputError is not null)
+        {
+            Console.Error.WriteLine($"Incomplete dump to '{outputPath}': {outputError.Message}");
+            return 1;
         }
 
         if (inputError is not null)

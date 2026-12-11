@@ -12,7 +12,18 @@ Start a peer listening on `127.0.0.1:2179` in AS 64513, expecting AS 64512.
 BgpConsole listens on port 1179 and also dials the peer unless `passive` is
 true. With a remote router, use the actual peer and local bind addresses.
 The [sample routes](examples/routes.csv) are announced as supplied: no implicit
-AS prepend or next-hop rewrite. Both CLI paths are relative to the working directory.
+AS prepend or next-hop rewrite. CLI paths are relative to the working directory.
+
+To observe what a peer actually sends, add `--output received.csv` **on the
+receiver**. Choose a new filename; existing files are never overwritten.
+The UTF-8 CSV contains `peer,action,prefix,next_hop,as_path,origin,attributes_hex`.
+Each received IPv4 prefix gets its own row, including repeated announcements
+and withdrawals. Withdrawals leave the attribute columns empty. `attributes_hex`
+lists `flags:type:value` in hex for each attribute; AS sets use braces in the
+readable `as_path`. An empty End-of-RIB marker has no prefix and produces no row.
+The dump stays open across reconnects and is flushed after each UPDATE. Slow
+disk writes backpressure the receiver instead of dropping rows. Omit `--output`
+to skip dump decoding, formatting, and file writes.
 
 | JSON key | Meaning |
 |---|---|

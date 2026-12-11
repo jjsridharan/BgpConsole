@@ -22,6 +22,7 @@ public sealed class CliTests
         peer.Start();
         string config = Path.GetTempFileName();
         string routes = Path.GetTempFileName();
+        string output = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.csv");
         try
         {
             await File.WriteAllTextAsync(config, JsonSerializer.Serialize(new
@@ -32,7 +33,7 @@ public sealed class CliTests
             }), token);
             const string header = "prefix,next_hop,as_path,origin\n";
             await File.WriteAllTextAsync(routes, header + "203.0.113.0/24,192.0.2.1,64512,igp", token);
-            using var process = Start("--routes", routes, "--config", config);
+            using var process = Start("--output", output, "--routes", routes, "--config", config);
             try
             {
                 var diagnostics = process.StandardError.ReadToEndAsync(token);
@@ -52,7 +53,30 @@ public sealed class CliTests
                     {
                         Assert.Equal(new BgpMessageHeader(45, 2), await BgpMessageReader.ReadAsync(stream, buffer, token));
                         Assert.Equal(Convert.FromHexString("00000012400101004002040201FC00400304C000020118CB0071"), buffer[19..45]);
+                        foreach (string hex in new[]
+                        {
+                            "00000012400101004002040201FC01400304C000020218C6336418CB0071",
+                            "00000012400101004002040201FC01400304C000020318C63364",
+                            "000418C633640000",
+                        })
+                        {
+                            byte[] payload = Convert.FromHexString(hex);
+                            payload.CopyTo(buffer, BgpMessageHeader.Size);
+                            await BgpMessageWriter.WriteAsync(stream, 2, buffer, payload.Length, token);
+                        }
+
                         await File.WriteAllTextAsync(routes, header + "bad,192.0.2.1,,igp", token);
+                        client.Client.Shutdown(SocketShutdown.Send);
+                        Assert.Null(await BgpMessageReader.ReadAsync(stream, buffer, token));
+                        using var liveDump = new StreamReader(new FileStream(output, FileMode.Open, FileAccess.Read, FileShare.ReadWrite));
+                        Assert.Equal(new[]
+                        {
+                            "peer,action,prefix,next_hop,as_path,origin,attributes_hex",
+                            "127.0.0.1,announce,198.51.100.0/24,192.0.2.2,64513,igp,40:01:00 40:02:0201FC01 40:03:C0000202",
+                            "127.0.0.1,announce,203.0.113.0/24,192.0.2.2,64513,igp,40:01:00 40:02:0201FC01 40:03:C0000202",
+                            "127.0.0.1,announce,198.51.100.0/24,192.0.2.3,64513,igp,40:01:00 40:02:0201FC01 40:03:C0000203",
+                            "127.0.0.1,withdraw,198.51.100.0/24,,,,",
+                        }, (await liveDump.ReadToEndAsync(token)).Split(Environment.NewLine, StringSplitOptions.RemoveEmptyEntries));
                     }
                     else
                     {
@@ -76,6 +100,7 @@ public sealed class CliTests
         {
             File.Delete(config);
             File.Delete(routes);
+            File.Delete(output);
         }
     }
 
