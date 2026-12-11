@@ -72,6 +72,11 @@ public sealed class BgpPeerSessionManager
     public event Action<BgpUpdateMessage>? Ipv4UpdateReceived;
 
     /// <summary>
+    /// Observes decoded UPDATEs including negotiated multiprotocol routes. Attribute bytes borrow the receive buffer.
+    /// </summary>
+    public event Action<BgpUpdateMessage>? DecodedUpdateReceived;
+
+    /// <summary>
     /// Runs until canceled. The manager owns the listener for this run and closes it on exit.
     /// </summary>
     /// <param name="listener">Bound local endpoint; its address is also used for outbound connections.</param>
@@ -253,7 +258,7 @@ public sealed class BgpPeerSessionManager
                     progress.State = BgpSessionState.Established;
                 }
 
-                await RunEstablishedAsync(stream, peer, outbound, hold, clock, stop.Token);
+                await RunEstablishedAsync(stream, peer, outbound, hold, BgpIpv6Unicast.Negotiated(localOpen, peer), clock, stop.Token);
             }
             catch (OperationCanceledException) when (lost.IsCancellationRequested && !lifetime.IsCancellationRequested)
             {
@@ -289,9 +294,10 @@ public sealed class BgpPeerSessionManager
     /// <param name="peer">Validated peer OPEN.</param>
     /// <param name="outbound">Whether this connection was initiated locally.</param>
     /// <param name="holdSeconds">Negotiated hold time; zero disables both protocol timers.</param>
+    /// <param name="ipv6">Whether both OPENs advertised IPv6 unicast on this session.</param>
     /// <param name="clock">Protocol timer clock.</param>
     /// <param name="token">Ends both directions of this connection.</param>
-    private async Task RunEstablishedAsync(Stream stream, BgpOpenMessage peer, bool outbound, ushort holdSeconds, TimeProvider clock, CancellationToken token)
+    private async Task RunEstablishedAsync(Stream stream, BgpOpenMessage peer, bool outbound, ushort holdSeconds, bool ipv6, TimeProvider clock, CancellationToken token)
     {
         var hold = holdSeconds == 0 ? Timeout.InfiniteTimeSpan : TimeSpan.FromSeconds(holdSeconds);
         using var expired = new CancellationTokenSource();
@@ -357,7 +363,16 @@ public sealed class BgpPeerSessionManager
 
                 if (type == BgpMessageType.Update)
                 {
-                    Ipv4UpdateReceived?.Invoke(BgpUpdateMessage.Read(payload));
+                    if (DecodedUpdateReceived is not null || Ipv4UpdateReceived is not null)
+                    {
+                        var decoded = BgpUpdateMessage.Read(payload);
+                        if (!ipv6 && decoded.HasIpv6Unicast)
+                        {
+                            throw new InvalidDataException("Received IPv6 unicast without negotiation.");
+                        }
+                        DecodedUpdateReceived?.Invoke(decoded);
+                        Ipv4UpdateReceived?.Invoke(decoded);
+                    }
                     UpdateReceived?.Invoke(payload);
                 }
             }
@@ -377,9 +392,19 @@ public sealed class BgpPeerSessionManager
         async Task SendUpdatesAsync(Func<CancellationToken, IAsyncEnumerable<BgpUpdateMessage>> source)
         {
             byte[] buffer = new byte[BgpMessageHeader.MaxLength];
+            bool reported = false;
             await foreach (var update in source(stop.Token).WithCancellation(stop.Token))
             {
                 stop.Token.ThrowIfCancellationRequested();
+                if (!ipv6 && update.HasIpv6Unicast)
+                {
+                    if (!reported)
+                    {
+                        Trace.TraceWarning("Skipping IPv6-unicast UPDATEs: the family was not negotiated on this session.");
+                        reported = true;
+                    }
+                    continue;
+                }
                 int length = update.Write(buffer.AsSpan(BgpMessageHeader.Size));
                 await WriteFrameAsync(BgpMessageType.Update, buffer, length);
             }

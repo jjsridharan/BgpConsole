@@ -1,4 +1,6 @@
 using System.Globalization;
+using System.Net;
+using System.Net.Sockets;
 using System.Runtime.CompilerServices;
 
 namespace BgpConsole;
@@ -30,6 +32,28 @@ public static class BgpRouteCsvReader
     /// <returns>A stream of announcements; a malformed row throws rather than skipping routes.</returns>
     public static async IAsyncEnumerable<BgpRoute> ReadAsync(string path,
         [EnumeratorCancellation] CancellationToken cancellationToken = default)
+    {
+        int row = 1;
+        await foreach (var record in ReadAnnouncementsAsync(path, cancellationToken))
+        {
+            row++;
+            if (record.V6 is not null)
+            {
+                throw Error(path, row, 0, "IPv6 prefix in an IPv4-only reader");
+            }
+
+            yield return record.Route;
+        }
+    }
+
+    /// <summary>
+    /// Reads both route families, sharing origin and AS_PATH parsing with the IPv4 API.
+    /// </summary>
+    /// <param name="path">Route file.</param>
+    /// <param name="cancellationToken">Stops file I/O and enumeration.</param>
+    /// <returns>Common route fields and, for IPv6 rows, the IPv6 network and next hop.</returns>
+    internal static async IAsyncEnumerable<(BgpRoute Route, (IPNetwork Prefix, IPAddress NextHop)? V6)> ReadAnnouncementsAsync(
+        string path, [EnumeratorCancellation] CancellationToken cancellationToken)
     {
         int row = 0;
         await foreach (string line in File.ReadLinesAsync(path, cancellationToken))
@@ -74,25 +98,45 @@ public static class BgpRouteCsvReader
     /// <param name="path">Source file for diagnostics.</param>
     /// <param name="row">One-based physical line number.</param>
     /// <returns>The typed route.</returns>
-    private static BgpRoute ReadRoute(ReadOnlySpan<char> line, string path, int row)
+    private static (BgpRoute Route, (IPNetwork Prefix, IPAddress NextHop)? V6) ReadRoute(ReadOnlySpan<char> line, string path, int row)
     {
         var cidr = Field(ref line, path, row, 0);
         int slash = cidr.IndexOf('/');
-        if (slash < 0 || !TryAddress(cidr[..slash], out uint address) ||
-            !byte.TryParse(cidr[(slash + 1)..], NumberStyles.None, CultureInfo.InvariantCulture, out byte length) || length > 32)
+        var hopText = Field(ref line, path, row, 1);
+        BgpIpv4Prefix prefix = default;
+        uint nextHop = 0;
+        (IPNetwork, IPAddress)? v6 = null;
+        if (cidr.Contains(':'))
         {
-            throw Error(path, row, 0, "expected dotted-decimal IPv4 network and /0 through /32");
-        }
+            if (slash < 0 || cidr.Contains('%') || !IPNetwork.TryParse(cidr, out var network) ||
+                network.BaseAddress.AddressFamily != AddressFamily.InterNetworkV6)
+            {
+                throw Error(path, row, 0, "expected canonical IPv6 network and /0 through /128");
+            }
 
-        var prefix = new BgpIpv4Prefix(address, length);
-        if (prefix.Address != address)
-        {
-            throw Error(path, row, 0, "network prefix has host bits set");
-        }
+            if (hopText.Contains('%') || !IPAddress.TryParse(hopText, out var hop) || hop.AddressFamily != AddressFamily.InterNetworkV6)
+            {
+                throw Error(path, row, 1, "expected IPv6 next hop");
+            }
 
-        if (!TryAddress(Field(ref line, path, row, 1), out uint nextHop))
+            v6 = (network, hop);
+        }
+        else
         {
-            throw Error(path, row, 1, "expected dotted-decimal IPv4 next hop");
+            if (slash < 0 || !TryAddress(cidr[..slash], out uint address) ||
+                !byte.TryParse(cidr[(slash + 1)..], NumberStyles.None, CultureInfo.InvariantCulture, out byte length) || length > 32)
+            {
+                throw Error(path, row, 0, "expected dotted-decimal IPv4 network and /0 through /32");
+            }
+            prefix = new BgpIpv4Prefix(address, length);
+            if (prefix.Address != address)
+            {
+                throw Error(path, row, 0, "network prefix has host bits set");
+            }
+            if (!TryAddress(hopText, out nextHop))
+            {
+                throw Error(path, row, 1, "expected dotted-decimal IPv4 next hop");
+            }
         }
 
         var sequence = Field(ref line, path, row, 2);
@@ -121,7 +165,7 @@ public static class BgpRouteCsvReader
             "incomplete" => BgpOrigin.Incomplete,
             _ => throw Error(path, row, 3, "expected igp, egp, or incomplete"),
         };
-        return new BgpRoute(prefix, nextHop, numbers.AsMemory(0, count), origin);
+        return (new BgpRoute(prefix, nextHop, numbers.AsMemory(0, count), origin), v6);
     }
 
     /// <summary>

@@ -3,7 +3,8 @@ using System.Buffers.Binary;
 namespace BgpConsole;
 
 /// <summary>
-/// The payload of a standard IPv4-unicast UPDATE without ADD-PATH.
+/// A standard UPDATE without ADD-PATH. IPv4 NLRI uses the classic sections;
+/// IPv6 NLRI is carried inside MP_REACH and MP_UNREACH path attributes.
 /// Attribute values are carried on the wire once for all announced prefixes.
 /// </summary>
 /// <param name="Withdrawn">Previously advertised prefixes to remove.</param>
@@ -12,6 +13,24 @@ namespace BgpConsole;
 public sealed record BgpUpdateMessage(IReadOnlyList<BgpIpv4Prefix> Withdrawn,
     IReadOnlyList<BgpPathAttribute> Attributes, IReadOnlyList<BgpIpv4Prefix> Announced)
 {
+    /// <summary>
+    /// Identifies IPv6-unicast MP advertisements, withdrawals and EOR without decoding their NLRI.
+    /// </summary>
+    internal bool HasIpv6Unicast
+    {
+        get
+        {
+            foreach (var attribute in Attributes)
+            {
+                if (attribute.IsIpv6Unicast)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+
     /// <summary>
     /// Maximum payload after the common header in a standard message.
     /// </summary>

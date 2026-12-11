@@ -1,6 +1,6 @@
 # BgpConsole
 
-Run one BGP peer and advertise an IPv4 route CSV. With the .NET 10 SDK, from
+Run one BGP peer and advertise an IPv4/IPv6 route CSV. With the .NET 10 SDK, from
 the repository root:
 
 ```shell
@@ -17,7 +17,7 @@ AS prepend or next-hop rewrite. CLI paths are relative to the working directory.
 To observe what a peer actually sends, add `--output received.csv` **on the
 receiver**. Choose a new filename; existing files are never overwritten.
 The UTF-8 CSV contains `peer,action,prefix,next_hop,as_path,origin,attributes_hex`.
-Each received IPv4 prefix gets its own row, including repeated announcements
+Each received IPv4 or negotiated IPv6 prefix gets its own row, including repeated announcements
 and withdrawals. Withdrawals leave the attribute columns empty. `attributes_hex`
 lists `flags:type:value` in hex for each attribute; AS sets use braces in the
 readable `as_path`. An empty End-of-RIB marker has no prefix and produces no row.
@@ -27,13 +27,27 @@ to skip dump decoding, formatting, and file writes.
 
 | JSON key | Meaning |
 |---|---|
-| `localAddress`, `peerAddress` | Required IP literals of the same family. The CSV describes IPv4 routes even when TCP uses IPv6. |
+| `localAddress`, `peerAddress` | Required transport IP literals of the same family. IPv6 routes can be exchanged over IPv4 TCP, and vice versa. |
 | `localAs`, `peerAs` | Required local and expected remote two-octet AS numbers (1-65535). |
 | `routerId` | Required nonzero, dotted-decimal BGP identifier. |
 | `listenPort`, `peerPort` | Default 179. Local port 0 lets the OS allocate a port. |
 | `holdTimeSeconds` | Default 90. Zero disables hold and keepalive timers; otherwise at least 3. |
 | `passive` | Default false. True accepts inbound TCP only, including after a disconnect. |
-| `capabilities` | Optional array. `[]` sends no optional capabilities; `["ipv4-unicast"]` advertises the IPv4/unicast multiprotocol capability. CSV announcements use classic IPv4 NLRI. ADD-PATH, four-octet AS and arbitrary capability codes are not supported. |
+| `capabilities` | Optional array: `ipv4-unicast`, `ipv6-unicast`, or both. Default `[]`. IPv4 CSV routes use classic NLRI. ADD-PATH, four-octet AS and arbitrary capability codes are not supported. |
+
+### IPv6 unicast
+
+Set `"capabilities": ["ipv6-unicast"]` on **both** peers. Add an IPv6 row
+to the same route CSV, for example `2001:db8:1::/48,2001:db8::1,64512,igp`.
+Native IPv6 routes need an IPv6 next hop. The sender batches matching IPv6
+prefixes into MP_REACH_NLRI rather than the classic IPv4 sections. If either
+OPEN omits the IPv6 family, the sender skips IPv6 batches with a warning and
+continues sending IPv4. Negotiation starts afresh on reconnect.
+
+The receive dump decodes MP_REACH and MP_UNREACH (including a 32-byte
+global/link-local next-hop pair). The session API can send explicit IPv6
+withdrawals using `BgpIpv6Unicast.Encode(prefixes)`; CSV remains announcements
+only. IPv4 NLRI with an IPv6 next hop (Extended Next Hop) is not implemented.
 
 Use `--help` for syntax. Status and errors go to stderr. After the CSV ends,
 the session stays connected. If the peer disconnects, BgpConsole can reconnect

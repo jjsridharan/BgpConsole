@@ -43,7 +43,10 @@ prefix,next_hop,as_path,origin
 198.51.100.0/24,192.0.2.2,64513,igp
 ```
 
-Use four dotted-decimal octets without leading zeros. Prefixes must have no
+IPv4 uses four dotted-decimal octets without leading zeros. Native IPv6 rows
+use an IPv6 CIDR and IPv6 next hop; their MP-BGP family must be negotiated by
+both OPENs before transmission. IPv4 and IPv6 rows may share a file.
+Prefixes must have no
 host bits set. `as_path` is a space-separated sequence of ASNs (1-65535),
 leftmost first; an empty field means an empty path. No AS is added implicitly.
 `origin` is `igp`, `egp`, or `incomplete`. Surrounding whitespace and optional
@@ -94,5 +97,5 @@ candidate must not change the surviving connection's phase.
 
 No best-path selection, route reflection, or forwarding-table installation.
 Live commands to selectively announce or withdraw after the initial load,
-additional address families, and ADD-PATH can follow without expanding this
+address families beyond IPv4/IPv6 unicast, and ADD-PATH can follow without expanding this
 first milestone.

@@ -22,6 +22,8 @@ public enum BgpPathAttributeType : byte
     Origin = 1,
     AsPath = 2,
     NextHop = 3,
+    MpReach = 14,
+    MpUnreach = 15,
 }
 
 /// <summary>
@@ -32,6 +34,12 @@ public enum BgpPathAttributeType : byte
 /// <param name="Value">Raw value bytes without the attribute header.</param>
 public readonly record struct BgpPathAttribute(BgpPathAttributeFlags Flags, BgpPathAttributeType Type, ReadOnlyMemory<byte> Value)
 {
+    /// <summary>
+    /// Whether this attribute carries IPv6-unicast MP NLRI (AFI 2, SAFI 1).
+    /// </summary>
+    internal bool IsIpv6Unicast => Type is BgpPathAttributeType.MpReach or BgpPathAttributeType.MpUnreach &&
+        Value.Span.StartsWith((ReadOnlySpan<byte>)[0, 2, 1]);
+
     /// <summary>
     /// Gets the encoded length including the flags, type and length field.
     /// </summary>

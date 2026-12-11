@@ -4,7 +4,7 @@ using System.Net;
 namespace BgpConsole;
 
 /// <summary>
-/// Writes received IPv4 route changes, not a deduplicated routing table.
+/// Writes received IPv4 and IPv6 route changes, not a deduplicated routing table.
 /// </summary>
 internal static class BgpReceivedRouteCsv
 {
@@ -27,7 +27,31 @@ internal static class BgpReceivedRouteCsv
             writer.WriteLine($"{source},withdraw,{FormatPrefix(prefix)},,,,");
         }
 
-        if (update.Announced.Count != 0)
+        List<IPNetwork>? mpAnnounced = null;
+        string mpHop = "";
+        foreach (var attr in update.Attributes)
+        {
+            if (!attr.IsIpv6Unicast)
+            {
+                continue;
+            }
+
+            var (hops, networks) = BgpIpv6Unicast.Decode(attr);
+            if (attr.Type == BgpPathAttributeType.MpUnreach)
+            {
+                foreach (var network in networks)
+                {
+                    writer.WriteLine($"{source},withdraw,{network},,,,");
+                }
+            }
+            else
+            {
+                mpAnnounced = networks;
+                mpHop = string.Join<IPAddress>(' ', hops);
+            }
+        }
+
+        if (update.Announced.Count != 0 || mpAnnounced is { Count: > 0 })
         {
             string nextHop = "", asPath = "", origin = "";
             var raw = new List<string>(update.Attributes.Count);
@@ -55,10 +79,17 @@ internal static class BgpReceivedRouteCsv
                 }
             }
 
-            string attributes = $"{nextHop},{asPath},{origin},{string.Join(' ', raw)}";
+            string attributes = $"{asPath},{origin},{string.Join(' ', raw)}";
+            if (mpAnnounced is not null)
+            {
+                foreach (var prefix in mpAnnounced)
+                {
+                    writer.WriteLine($"{source},announce,{prefix},{mpHop},{attributes}");
+                }
+            }
             foreach (var prefix in update.Announced)
             {
-                writer.WriteLine($"{source},announce,{FormatPrefix(prefix)},{attributes}");
+                writer.WriteLine($"{source},announce,{FormatPrefix(prefix)},{nextHop},{attributes}");
             }
         }
 

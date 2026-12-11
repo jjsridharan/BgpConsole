@@ -77,7 +77,7 @@ internal static class Program
             {
                 dump.WriteLine(BgpReceivedRouteCsv.Header);
                 dump.Flush();
-                manager.Ipv4UpdateReceived += update =>
+                manager.DecodedUpdateReceived += update =>
                 {
                     try
                     {
