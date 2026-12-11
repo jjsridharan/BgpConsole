@@ -66,7 +66,9 @@ To advertise a CSV through the session API, configure `SessionUpdates` with
 `new BgpRouteFileSource(path).ReadUpdatesAsync`. Each established session opens
 the file from row one. Consecutive rows with identical origin, ordered AS path,
 and next hop share a frame up to the 4096-byte limit. End of file flushes the
-last batch without disconnecting the peer or implicitly sending End-of-RIB.
+last batch without disconnecting the peer. By default neither family sends
+End-of-RIB. Optional per-family delays schedule one marker after successful
+load completion on that session; omitting a family withholds its marker.
 An error partway through a load cannot retract frames already sent.
 
 CLI spelling is an implementation decision.

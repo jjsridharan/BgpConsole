@@ -21,7 +21,7 @@ internal enum BgpCapabilityCode : byte
 /// <summary>
 /// Two-octet BGP address family identifiers, distinct from socket address families.
 /// </summary>
-internal enum BgpAfi : ushort
+public enum BgpAfi : ushort
 {
     Ipv4 = 1,
     Ipv6 = 2,

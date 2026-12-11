@@ -50,6 +50,16 @@ public sealed class BgpPeerSessionManager
     public bool Passive { get; init; }
 
     /// <summary>
+    /// Optional automatic EOR schedule for each session's initial load; disabled by default.
+    /// </summary>
+    public BgpEndOfRib? EndOfRib { get; init; }
+
+    /// <summary>
+    /// Reports an inbound End-of-RIB marker independently of route dump subscriptions.
+    /// </summary>
+    public event Action<BgpAfi>? EndOfRibReceived;
+
+    /// <summary>
     /// Reports the remote OPEN and whether we initiated the selected TCP connection.
     /// </summary>
     public event Action<BgpOpenMessage, bool>? Established;
@@ -98,6 +108,7 @@ public sealed class BgpPeerSessionManager
         ArgumentNullException.ThrowIfNull(listener);
         ArgumentNullException.ThrowIfNull(peerEndpoint);
         ArgumentNullException.ThrowIfNull(localOpen);
+        EndOfRib?.Validate();
         if (OutboundUpdates is not null && SessionUpdates is not null)
         {
             throw new ArgumentException("Configure only one outbound UPDATE source.");
@@ -327,9 +338,9 @@ public sealed class BgpPeerSessionManager
             {
                 Established?.Invoke(peer, outbound);
                 var updates = SessionUpdates?.Invoke(addPath.Send, stop.Token) ?? OutboundUpdates?.Invoke(stop.Token);
-                if (updates is not null)
+                if (updates is not null || EndOfRib is not null)
                 {
-                    advertisements = SendUpdatesAsync(updates);
+                    advertisements = SendUpdatesAsync(updates ?? AsyncEnumerable.Empty<BgpUpdateMessage>());
                     await Task.WhenAny(reader, writer, advertisements);
                 }
                 else
@@ -375,6 +386,14 @@ public sealed class BgpPeerSessionManager
 
                 if (type == BgpMessageType.Update)
                 {
+                    if (EndOfRibReceived is { } observe && BgpEndOfRib.ReadFamily(payload) is { } family)
+                    {
+                        if (family == BgpAfi.Ipv6 && !capabilities.Ipv6)
+                        {
+                            throw new InvalidDataException("Received IPv6 EOR without negotiated IPv6 unicast.");
+                        }
+                        observe(family);
+                    }
                     if (DecodedUpdateReceived is not null || Ipv4UpdateReceived is not null)
                     {
                         var decoded = BgpUpdateMessage.Read(payload, addPath.Receive);
@@ -421,8 +440,17 @@ public sealed class BgpPeerSessionManager
                 await WriteFrameAsync(BgpMessageType.Update, buffer, length);
             }
 
-            // Exhausting an input file ends advertising, not receiving or keepalive processing.
+            if (EndOfRib is not null)
+            {
+                await EndOfRib.SendAsync(capabilities.Ipv6, WriteMarker, clock, stop.Token);
+            }
             await Task.Delay(Timeout.InfiniteTimeSpan, stop.Token);
+
+            ValueTask WriteMarker(BgpUpdateMessage marker)
+            {
+                int length = marker.Write(buffer.AsSpan(BgpMessageHeader.Size), addPath.Send);
+                return WriteFrameAsync(BgpMessageType.Update, buffer, length);
+            }
         }
 
         async ValueTask WriteFrameAsync(BgpMessageType type, Memory<byte> buffer, int length)

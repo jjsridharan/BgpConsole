@@ -66,10 +66,14 @@ internal static class Program
             // Check access now, without parsing a potentially large route file twice.
             File.OpenRead(routePath).Dispose();
             var source = new BgpRouteFileSource(routePath);
-            var manager = new BgpPeerSessionManager { Passive = config.Passive, SessionUpdates = ReadRoutesAsync };
+            var manager = new BgpPeerSessionManager { Passive = config.Passive, SessionUpdates = ReadRoutesAsync, EndOfRib = config.EndOfRib };
             manager.Established += (remote, outbound) =>
             {
                 Console.Error.WriteLine($"Established {peer.Address} AS {remote.MyAs} ({(outbound ? "outbound" : "inbound")}).");
+            };
+            manager.EndOfRibReceived += family =>
+            {
+                Console.Error.WriteLine($"Received {family} unicast End-of-RIB from {peer.Address}.");
             };
             using var listener = new BgpTcpListener(local);
             using var dump = outputPath is null ? null : new StreamWriter(new FileStream(outputPath, FileMode.CreateNew, FileAccess.Write, FileShare.Read));

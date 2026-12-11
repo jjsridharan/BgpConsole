@@ -21,7 +21,7 @@ namespace BgpConsole;
 /// <param name="Capabilities">Named OPEN capabilities. Omit for a plain BGP-4 OPEN.</param>
 internal sealed record PeerConfig(string LocalAddress, string PeerAddress, ushort LocalAs, ushort PeerAs,
     string RouterId, int ListenPort = 179, int PeerPort = 179, ushort HoldTimeSeconds = 90,
-    bool Passive = false, string[]? Capabilities = null, PeerConfig.AddPathConfig? AddPath = null)
+    bool Passive = false, string[]? Capabilities = null, PeerConfig.AddPathConfig? AddPath = null, BgpEndOfRib? EndOfRib = null)
 {
     /// <summary>
     /// Reads a case-sensitive camelCase config, rejecting typos and omitted required fields.
@@ -51,6 +51,7 @@ internal sealed record PeerConfig(string LocalAddress, string PeerAddress, ushor
     internal (IPEndPoint Local, IPEndPoint Peer, BgpOpenMessage Open) Resolve()
     {
         var local = ParseAddress(LocalAddress, "localAddress");
+        EndOfRib?.Validate();
         var peer = ParseAddress(PeerAddress, "peerAddress");
         var id = ParseAddress(RouterId, "routerId");
         if (local.AddressFamily != peer.AddressFamily || peer.Equals(IPAddress.Any) || peer.Equals(IPAddress.IPv6Any))

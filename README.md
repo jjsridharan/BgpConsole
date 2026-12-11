@@ -35,6 +35,21 @@ to skip dump decoding, formatting, and file writes.
 | `passive` | Default false. True accepts inbound TCP only, including after a disconnect. |
 | `capabilities` | Optional array: `ipv4-unicast`, `ipv6-unicast`, `extended-next-hop`. Default `[]`. `extended-next-hop` requires `ipv4-unicast`. Four-octet AS and arbitrary capability codes are not supported. |
 | `addPath` | Optional object, e.g. `{"ipv4":"both","ipv6":"receive"}`. Each direction is `none` (default), `send`, `receive`, or `both`. IPv6 requires `ipv6-unicast`. |
+| `endOfRib` | Optional object. For each family, a missing or `null` delay withholds its automatic marker, `0` sends immediately after the initial load, and a positive number delays it by that many seconds. |
+
+### End-of-RIB testing
+
+For example, set `"endOfRib": {"ipv4DelaySeconds": 0, "ipv6DelaySeconds": 5}`
+on the sender. After the last CSV batch has been written, the peer sends classic
+IPv4 EOR immediately and IPv6 EOR five seconds after the same load boundary.
+Set the IPv6 delay to `null` to withhold just that marker. IPv6 EOR requires
+mutual `ipv6-unicast`; classic IPv4 EOR does not require an MP capability.
+A header-only CSV is a successful empty load. A failed load does not trigger
+automatic EOR. Disconnect cancels pending delays; reconnect starts a fresh replay.
+
+Received markers are reported on stderr, not as route rows in `--output`. The
+wire markers have no path IDs even when ADD-PATH is active. EOR does not by
+itself enable graceful restart or stale-route retention.
 
 ### Multiple paths to the same prefix (RFC 7911)
 
