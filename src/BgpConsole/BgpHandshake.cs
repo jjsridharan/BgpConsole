@@ -6,26 +6,6 @@ namespace BgpConsole;
 public static class BgpHandshake
 {
     /// <summary>
-    /// Wire type of an OPEN message.
-    /// </summary>
-    private const byte Open = 1;
-
-    /// <summary>
-    /// Wire type of a NOTIFICATION message.
-    /// </summary>
-    private const byte Notification = 3;
-
-    /// <summary>
-    /// OPEN Message Error / Bad Peer AS. This notification carries no diagnostic data.
-    /// </summary>
-    private static readonly BgpNotificationMessage BadPeerAs = new(2, 2);
-
-    /// <summary>
-    /// Wire type of a KEEPALIVE message.
-    /// </summary>
-    private const byte Keepalive = 4;
-
-    /// <summary>
     /// Exchanges OPEN and KEEPALIVE in order. Successful completion means Established.
     /// </summary>
     /// <param name="stream">Caller-owned connection. Do not use it concurrently; close it if the handshake fails.</param>
@@ -37,6 +17,22 @@ public static class BgpHandshake
     public static async Task<BgpOpenMessage> EstablishAsync(Stream stream, BgpOpenMessage localOpen,
         ushort expectedPeerAs, CancellationToken cancellationToken)
     {
+        var peer = await ExchangeOpenAsync(stream, localOpen, expectedPeerAs, cancellationToken);
+        await ConfirmAsync(stream, cancellationToken);
+        return peer;
+    }
+
+    /// <summary>
+    /// Exchanges OPENs up to the point where the connection owner can resolve a collision.
+    /// </summary>
+    /// <param name="stream">Candidate connection.</param>
+    /// <param name="localOpen">Local OPEN to send.</param>
+    /// <param name="expectedPeerAs">Configured peer AS.</param>
+    /// <param name="cancellationToken">Cancels the exchange.</param>
+    /// <returns>The validated remote OPEN.</returns>
+    internal static async Task<BgpOpenMessage> ExchangeOpenAsync(Stream stream, BgpOpenMessage localOpen,
+        ushort expectedPeerAs, CancellationToken cancellationToken)
+    {
         ArgumentNullException.ThrowIfNull(stream);
         ArgumentNullException.ThrowIfNull(localOpen);
         if (localOpen.Identifier == 0 || localOpen.HoldTime is 1 or 2)
@@ -46,12 +42,12 @@ public static class BgpHandshake
 
         byte[] buffer = new byte[BgpMessageHeader.MaxLength];
         int length = localOpen.Write(buffer.AsSpan(BgpMessageHeader.Size));
-        await BgpMessageWriter.WriteAsync(stream, Open, buffer, length, cancellationToken);
+        await BgpMessageWriter.WriteAsync(stream, (byte)BgpMessageType.Open, buffer, length, cancellationToken);
 
         var header = await BgpMessageReader.ReadAsync(stream, buffer, cancellationToken)
             ?? throw new EndOfStreamException("Peer disconnected while waiting for OPEN.");
         ThrowIfNotification(header, buffer);
-        if (header.Type != Open)
+        if (header.Type != (byte)BgpMessageType.Open)
         {
             throw new InvalidDataException($"Expected OPEN, received message type {header.Type}.");
         }
@@ -59,8 +55,8 @@ public static class BgpHandshake
         var peer = BgpOpenMessage.Read(buffer.AsSpan(BgpMessageHeader.Size, header.Length - BgpMessageHeader.Size));
         if (peer.MyAs != expectedPeerAs)
         {
-            length = BadPeerAs.Write(buffer.AsSpan(BgpMessageHeader.Size));
-            await BgpMessageWriter.WriteAsync(stream, Notification, buffer, length, cancellationToken);
+            length = BgpNotificationMessage.BadPeerAs.Write(buffer.AsSpan(BgpMessageHeader.Size));
+            await BgpMessageWriter.WriteAsync(stream, (byte)BgpMessageType.Notification, buffer, length, cancellationToken);
             throw new InvalidDataException($"Expected peer AS {expectedPeerAs}, received {peer.MyAs}.");
         }
 
@@ -74,16 +70,26 @@ public static class BgpHandshake
             throw new InvalidDataException($"Unacceptable peer hold time: {peer.HoldTime} seconds.");
         }
 
-        await BgpMessageWriter.WriteAsync(stream, Keepalive, buffer, 0, cancellationToken);
-        header = await BgpMessageReader.ReadAsync(stream, buffer, cancellationToken)
+        return peer;
+    }
+
+    /// <summary>
+    /// Confirms a selected connection before it may be reported as Established.
+    /// </summary>
+    /// <param name="stream">Selected connection.</param>
+    /// <param name="cancellationToken">Cancels the exchange.</param>
+    internal static async Task ConfirmAsync(Stream stream, CancellationToken cancellationToken)
+    {
+        byte[] buffer = new byte[BgpMessageHeader.MaxLength];
+        await BgpMessageWriter.WriteAsync(stream, (byte)BgpMessageType.Keepalive, buffer, 0, cancellationToken);
+        var header = await BgpMessageReader.ReadAsync(stream, buffer, cancellationToken)
             ?? throw new EndOfStreamException("Peer disconnected while waiting for KEEPALIVE.");
         ThrowIfNotification(header, buffer);
-        if (header.Type != Keepalive || header.Length != BgpMessageHeader.Size)
+        if (header.Type != (byte)BgpMessageType.Keepalive || header.Length != BgpMessageHeader.Size)
         {
             throw new InvalidDataException($"Expected an empty KEEPALIVE, received message type {header.Type} with length {header.Length}.");
         }
 
-        return peer;
     }
 
     /// <summary>
@@ -93,7 +99,7 @@ public static class BgpHandshake
     /// <param name="buffer">Receive buffer containing the complete frame.</param>
     private static void ThrowIfNotification(BgpMessageHeader header, ReadOnlySpan<byte> buffer)
     {
-        if (header.Type == Notification)
+        if (header.Type == (byte)BgpMessageType.Notification)
         {
             throw new BgpNotificationException(BgpNotificationMessage.Read(buffer[BgpMessageHeader.Size..header.Length]));
         }
@@ -105,7 +111,7 @@ public static class BgpHandshake
 /// </summary>
 /// <param name="notification">The peer's decoded error code, subcode and diagnostic data.</param>
 public sealed class BgpNotificationException(BgpNotificationMessage notification)
-    : IOException(notification is { ErrorCode: 2, ErrorSubcode: 2 }
+    : IOException(notification is { ErrorCode: (byte)BgpErrorCode.OpenMessageError, ErrorSubcode: (byte)BgpOpenErrorSubcode.BadPeerAs }
         ? "Peer reported OPEN Message Error / Bad Peer AS (2/2)."
         : $"Peer reported BGP NOTIFICATION {notification.ErrorCode}/{notification.ErrorSubcode}.")
 {

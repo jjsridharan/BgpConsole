@@ -9,6 +9,24 @@ namespace BgpConsole;
 public sealed record BgpNotificationMessage(byte ErrorCode, byte ErrorSubcode, ReadOnlyMemory<byte> Data = default)
 {
     /// <summary>
+    /// The peer's OPEN did not advertise the configured AS.
+    /// </summary>
+    internal static BgpNotificationMessage BadPeerAs { get; } =
+        new((byte)BgpErrorCode.OpenMessageError, (byte)BgpOpenErrorSubcode.BadPeerAs);
+
+    /// <summary>
+    /// No qualifying message arrived before the hold deadline. This category has no subcode.
+    /// </summary>
+    internal static BgpNotificationMessage HoldTimerExpired { get; } =
+        new((byte)BgpErrorCode.HoldTimerExpired, 0);
+
+    /// <summary>
+    /// The connection lost collision resolution to another candidate.
+    /// </summary>
+    internal static BgpNotificationMessage ConnectionCollisionResolution { get; } =
+        new((byte)BgpErrorCode.Cease, (byte)BgpCeaseSubcode.ConnectionCollisionResolution);
+
+    /// <summary>
     /// Reads a complete payload and retains its diagnostic data independently of the receive buffer.
     /// </summary>
     /// <param name="source">Payload bytes following the common BGP header.</param>

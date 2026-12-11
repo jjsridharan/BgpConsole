@@ -12,7 +12,10 @@ optional output file records what the neighbor advertises back.
    small BGP finite-state machine for connection setup, OPEN and KEEPALIVE
    exchange, hold-time expiry, and session teardown. Send route UPDATEs only
    in Established state. Support inbound as well as outbound TCP connections;
-   the session layer resolves simultaneous connections after OPEN exchange,
+   by default the peer both listens and dials. An optional per-peer `Passive`
+   setting disables outbound TCP attempts, including retries after disconnect.
+   Inbound sessions still exchange OPENs, KEEPALIVEs, and routes normally.
+   The session layer resolves simultaneous connections after OPEN exchange,
    not in the TCP listener. Start with IPv4 unicast. Reject unsupported
    configuration explicitly; offering a capability does not mean the neighbor
    negotiated it.
@@ -34,6 +37,14 @@ decisions. Use public BGP specifications and original fixtures; no internal
 libraries, source, or lab configuration are prerequisites.
 
 ## How we will judge it
+
+For session management, force two simultaneous TCP connections to the same
+peer. Before confirmation, retain the connection initiated by the speaker
+with the higher BGP identifier (higher AS breaks an external-peering tie).
+A duplicate must not displace an established session. Disconnect the winner
+and verify a replacement can establish. Use the smaller advertised hold time;
+zero disables both hold expiry and periodic KEEPALIVEs. These checks do not
+require route selection or an UPDATE encoder.
 
 - **Correctness first:** establish a session with an independent BGP speaker.
   Verify that it receives the expected prefixes and attributes from the input
