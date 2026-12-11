@@ -11,7 +11,9 @@ optional output file records what the neighbor advertises back.
    remote AS numbers, local BGP identifier, and capabilities to offer. Use a
    small BGP finite-state machine for connection setup, OPEN and KEEPALIVE
    exchange, hold-time expiry, and session teardown. Send route UPDATEs only
-   in Established state. Start with IPv4 unicast. Reject unsupported
+   in Established state. Support inbound as well as outbound TCP connections;
+   the session layer resolves simultaneous connections after OPEN exchange,
+   not in the TCP listener. Start with IPv4 unicast. Reject unsupported
    configuration explicitly; offering a capability does not mean the neighbor
    negotiated it.
 2. **Advertise the input file.** Accept a file of initial announcements, each
