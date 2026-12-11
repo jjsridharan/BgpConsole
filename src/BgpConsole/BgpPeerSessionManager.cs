@@ -20,6 +20,26 @@ public sealed class BgpPeerSessionManager
     private Candidate? selected;
 
     /// <summary>
+    /// Progress of the single inbound slot, independent of the outbound attempt.
+    /// </summary>
+    private readonly ConnectionProgress inboundProgress = new();
+
+    /// <summary>
+    /// Progress of the single outbound slot; remains Idle in passive mode.
+    /// </summary>
+    private readonly ConnectionProgress outboundProgress = new();
+
+    /// <summary>
+    /// Gets the inbound connection phase, or Active while listening without an inbound candidate.
+    /// </summary>
+    public BgpSessionState InboundState => inboundProgress.State;
+
+    /// <summary>
+    /// Gets the outbound connection phase, including Connect while dialing and Active while waiting to retry.
+    /// </summary>
+    public BgpSessionState OutboundState => outboundProgress.State;
+
+    /// <summary>
     /// Prevents concurrent supervisors from sharing selection state.
     /// </summary>
     private int running;
@@ -86,11 +106,14 @@ public sealed class BgpPeerSessionManager
         finally
         {
             listener.Dispose();
+            inboundProgress.State = BgpSessionState.Idle;
+            outboundProgress.State = BgpSessionState.Idle;
             Volatile.Write(ref running, 0);
         }
 
         async Task AcceptLoopAsync()
         {
+            inboundProgress.State = BgpSessionState.Active;
             Task inbound = Task.CompletedTask;
             try
             {
@@ -142,6 +165,7 @@ public sealed class BgpPeerSessionManager
                         using (var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30), clock))
                         using (var connect = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token, deadline.Token))
                         {
+                            outboundProgress.State = BgpSessionState.Connect;
                             await socket.ConnectAsync(peerEndpoint, connect.Token);
                         }
                     }
@@ -160,6 +184,7 @@ public sealed class BgpPeerSessionManager
                     }
                 }
 
+                outboundProgress.State = dial ? BgpSessionState.Active : BgpSessionState.Idle;
                 await Task.Delay(retry, clock, lifetime.Token);
             }
         }
@@ -169,21 +194,26 @@ public sealed class BgpPeerSessionManager
             using var stream = new NetworkStream(socket, ownsSocket: true);
             using var lost = new CancellationTokenSource();
             using var stop = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token, lost.Token);
-            var candidate = new Candidate(outbound, lost);
+            var progress = outbound ? outboundProgress : inboundProgress;
+            var candidate = new Candidate(outbound, lost, progress);
             try
             {
                 using var openDeadline = new CancellationTokenSource(TimeSpan.FromMinutes(4), clock);
                 using var opening = CancellationTokenSource.CreateLinkedTokenSource(stop.Token, openDeadline.Token);
-                var peer = await BgpHandshake.ExchangeOpenAsync(stream, localOpen, peerAs, opening.Token);
+                var peer = await BgpHandshake.ExchangeOpenAsync(stream, localOpen, peerAs, opening.Token, () =>
+                {
+                    progress.State = BgpSessionState.OpenSent;
+                });
                 lock (gate)
                 {
                     // For equal identifiers on external peering, the higher AS acts as the higher identifier.
                     bool preferOutbound = localOpen.Identifier != peer.Identifier
                         ? localOpen.Identifier > peer.Identifier : localOpen.MyAs > peer.MyAs;
-                    if (selected is null || (!selected.IsEstablished && outbound == preferOutbound && selected.Outbound != outbound))
+                    if (selected is null || (selected.Progress.State != BgpSessionState.Established && outbound == preferOutbound && selected.Outbound != outbound))
                     {
                         selected?.Lost.Cancel();
                         selected = candidate;
+                        progress.State = BgpSessionState.OpenConfirm;
                     }
                     else
                     {
@@ -208,7 +238,7 @@ public sealed class BgpPeerSessionManager
                 lock (gate)
                 {
                     stop.Token.ThrowIfCancellationRequested();
-                    candidate.IsEstablished = true;
+                    progress.State = BgpSessionState.Established;
                 }
 
                 await RunEstablishedAsync(stream, peer, outbound, hold, clock, stop.Token);
@@ -233,6 +263,8 @@ public sealed class BgpPeerSessionManager
                     {
                         selected = null;
                     }
+
+                    progress.State = lifetime.IsCancellationRequested ? BgpSessionState.Idle : BgpSessionState.Active;
                 }
             }
         }
@@ -348,11 +380,17 @@ public sealed class BgpPeerSessionManager
     /// </summary>
     /// <param name="Outbound">True when initiated locally.</param>
     /// <param name="Lost">Cancels only this candidate when a collision replaces it.</param>
-    private sealed record Candidate(bool Outbound, CancellationTokenSource Lost)
+    /// <param name="Progress">Phase of this candidate's direction; not reused until its task finishes.</param>
+    private sealed record Candidate(bool Outbound, CancellationTokenSource Lost, ConnectionProgress Progress);
+
+    /// <summary>
+    /// One slot per direction: the accept loop admits one inbound candidate and the dial loop awaits one outbound candidate.
+    /// </summary>
+    private sealed class ConnectionProgress
     {
         /// <summary>
-        /// Protects an already established session against new candidates.
+        /// Publishes progress to observers without taking the collision-selection lock.
         /// </summary>
-        internal bool IsEstablished { get; set; }
+        internal volatile BgpSessionState State = BgpSessionState.Idle;
     }
 }

@@ -46,6 +46,12 @@ and verify a replacement can establish. Use the smaller advertised hold time;
 zero disables both hold expiry and periodic KEEPALIVEs. These checks do not
 require route selection or an UPDATE encoder.
 
+Expose inbound and outbound progress separately: Idle (inactive), Connect
+(outbound TCP attempt), Active (listening or waiting to retry), OpenSent
+(local OPEN written), OpenConfirm (peer OPEN accepted; awaiting confirmation),
+and Established. Passive mode leaves outbound progress Idle. A losing
+candidate must not change the surviving connection's phase.
+
 - **Correctness first:** establish a session with an independent BGP speaker.
   Verify that it receives the expected prefixes and attributes from the input
   file. Have it announce, change, then withdraw a different prefix and verify

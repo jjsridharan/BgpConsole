@@ -29,9 +29,10 @@ public static class BgpHandshake
     /// <param name="localOpen">Local OPEN to send.</param>
     /// <param name="expectedPeerAs">Configured peer AS.</param>
     /// <param name="cancellationToken">Cancels the exchange.</param>
+    /// <param name="openSent">Optional progress callback after the complete local OPEN has been written.</param>
     /// <returns>The validated remote OPEN.</returns>
     internal static async Task<BgpOpenMessage> ExchangeOpenAsync(Stream stream, BgpOpenMessage localOpen,
-        ushort expectedPeerAs, CancellationToken cancellationToken)
+        ushort expectedPeerAs, CancellationToken cancellationToken, Action? openSent = null)
     {
         ArgumentNullException.ThrowIfNull(stream);
         ArgumentNullException.ThrowIfNull(localOpen);
@@ -43,6 +44,7 @@ public static class BgpHandshake
         byte[] buffer = new byte[BgpMessageHeader.MaxLength];
         int length = localOpen.Write(buffer.AsSpan(BgpMessageHeader.Size));
         await BgpMessageWriter.WriteAsync(stream, (byte)BgpMessageType.Open, buffer, length, cancellationToken);
+        openSent?.Invoke();
 
         var header = await BgpMessageReader.ReadAsync(stream, buffer, cancellationToken)
             ?? throw new EndOfStreamException("Peer disconnected while waiting for OPEN.");

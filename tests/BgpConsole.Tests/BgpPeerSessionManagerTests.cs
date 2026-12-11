@@ -34,6 +34,8 @@ public sealed class BgpPeerSessionManagerTests
         try
         {
             byte[] buffer = new byte[4096];
+            Assert.Equal(BgpSessionState.Active, manager.InboundState);
+            Assert.Equal(BgpSessionState.Idle, manager.OutboundState);
             for (int session = 0; session < 2; session++)
             {
                 clock.Advance(TimeSpan.FromMinutes(1));
@@ -46,6 +48,8 @@ public sealed class BgpPeerSessionManagerTests
                 await ExpectFrameAsync(stream, 4, buffer, token);
                 await BgpMessageWriter.WriteAsync(stream, 4, buffer, 0, token);
                 Assert.False(await established.Reader.ReadAsync(token));
+                Assert.Equal(BgpSessionState.Established, manager.InboundState);
+                Assert.Equal(BgpSessionState.Idle, manager.OutboundState);
 
                 client.Client.Shutdown(SocketShutdown.Send);
                 Assert.Null(await BgpMessageReader.ReadAsync(stream, buffer, token));
@@ -61,6 +65,8 @@ public sealed class BgpPeerSessionManagerTests
             {
                 return run.WaitAsync(token);
             });
+            Assert.Equal(BgpSessionState.Idle, manager.InboundState);
+            Assert.Equal(BgpSessionState.Idle, manager.OutboundState);
         }
     }
 
@@ -103,6 +109,9 @@ public sealed class BgpPeerSessionManagerTests
             await ExpectFrameAsync(winner, 1, buffer, token);
             await SendOpenAsync(loser, buffer, 0, token);
             await ExpectFrameAsync(loser, 4, buffer, token);
+            Assert.Equal(BgpSessionState.OpenConfirm, expectOutbound ? manager.InboundState : manager.OutboundState);
+            // The preferred socket has sent OPEN, but we have not sent its peer OPEN yet.
+            await WaitForOpenSentAsync();
             await SendOpenAsync(winner, buffer, 0, token);
             await ExpectFrameAsync(winner, 4, buffer, token);
             var cease = await ExpectFrameAsync(loser, 3, buffer, token);
@@ -110,6 +119,7 @@ public sealed class BgpPeerSessionManagerTests
             Assert.Null(await BgpMessageReader.ReadAsync(loser, buffer, token));
             await BgpMessageWriter.WriteAsync(winner, 4, buffer, 0, token);
             Assert.Equal(expectOutbound, await established.Reader.ReadAsync(token));
+            Assert.Equal(BgpSessionState.Established, expectOutbound ? manager.OutboundState : manager.InboundState);
 
             var winnerSocket = expectOutbound ? outboundSocket : inboundClient.Client;
             winnerSocket.Shutdown(SocketShutdown.Both);
@@ -121,6 +131,15 @@ public sealed class BgpPeerSessionManagerTests
             await BgpMessageWriter.WriteAsync(replacementStream, 4, buffer, 0, token);
             Assert.True(await established.Reader.ReadAsync(token));
             Assert.False(established.Reader.TryRead(out _));
+
+            async Task WaitForOpenSentAsync()
+            {
+                while ((expectOutbound ? manager.OutboundState : manager.InboundState) != BgpSessionState.OpenSent)
+                {
+                    token.ThrowIfCancellationRequested();
+                    await Task.Yield();
+                }
+            }
         }
         finally
         {
