@@ -30,17 +30,18 @@ public sealed partial class CliTests
         var family = !identified ? BgpAddPathFamilies.None : ipv6 ? BgpAddPathFamilies.Ipv6 : BgpAddPathFamilies.Ipv4;
         try
         {
-            await File.WriteAllTextAsync(config, JsonSerializer.Serialize(new
+            await File.WriteAllTextAsync(config, JsonSerializer.Serialize(new[] { new
             {
+                name = "test", routes,
                 localAddress = "127.0.0.1", peerAddress = "127.0.0.1", listenPort = 0,
                 peerPort = ((IPEndPoint)listener.LocalEndpoint).Port, localAs = 64512, peerAs = internalPeer ? 64512 : 64513,
                 routerId = "192.0.2.1", holdTimeSeconds = 0, capabilities = new[] { "ipv6-unicast" },
                 addPath = new { ipv4 = "send", ipv6 = "send" }, endOfRib = new { ipv6DelaySeconds = 300 },
-            }), token);
+            } }), token);
             await File.WriteAllTextAsync(routes, identified
                 ? $"prefix,next_hop,as_path,origin,path_id\n{prefix},{hop},64512,igp,100\n{prefix},{hop},64512,igp,200\n"
                 : $"prefix,next_hop,as_path,origin\n{prefix},{hop},64512,igp\n", token);
-            using var process = Start("--commands", "--config", config, "--routes", routes);
+            using var process = Start("--commands", "--config", config);
             try
             {
                 await Request(new { op = "withdraw", prefix, pathId = 100 }, "none", "not_ready");

@@ -1,21 +1,66 @@
 # BgpConsole
 
-Run one BGP peer and advertise an IPv4/IPv6 route CSV. With the .NET 10 SDK, from
+Run one or more BGP peers and advertise IPv4/IPv6 route CSVs. With the .NET 10 SDK, from
 the repository root:
 
 ```shell
-dotnet run -c Release --project src/BgpConsole -- --config examples/peer.json --routes examples/routes.csv
+dotnet run -c Release --project src/BgpConsole -- --config examples/peers.json
 ```
 
-The [sample config](examples/peer.json) uses loopback and unprivileged ports.
-Start a peer listening on `127.0.0.1:2179` in AS 64513, expecting AS 64512.
+## How does it compare with ExaBGP?
+
+In a cold-start test, one generator process on one VM emulated 96 peers.
+Each peer announced 10,000 IPv4 and 10,000 IPv6 host routes to the same
+router under test. Each route was reflected to one partner. Every passing run
+verified all 1.92 million input announcements at the router and all 1.92 million
+reflected deliveries at the receivers, including their expected route attributes.
+
+| Time in seconds | BgpConsole (4 runs, min-max) | ExaBGP 5.0.15 (1 run) |
+|---|---:|---:|
+| Launch to first TCP SYN | 3.27-3.46 | 520.50 |
+| Launch to first route at router NIC | 3.33-3.50 | 520.70 |
+| Launch to last route at router NIC | 7.06-7.42 | 588.32 |
+| Launch to last reflected route recorded | 50.99-52.50 | 594.82 |
+| First TCP SYN to last reflected route recorded | 47.72-49.07 | 74.32 |
+
+Most of the difference was **before the first connection attempt**. The launch
+clock includes loading per-peer CSVs for BgpConsole or static neighbor routes
+for ExaBGP. After the first SYN, the clock still includes session establishment,
+route reflection, and recording the results (per-prefix CSV for BgpConsole;
+a separate per-UPDATE JSON observer for ExaBGP). Neither measure is isolated
+encoder throughput or time to forwarding-table installation.
+
+In an earlier trial on a different router build, BgpConsole reached the full
+96-peer input count twice but had session resets before receiver verification
+completed. The cause was not established. The four passes above used disk-backed
+output without rebooting the generator between runs; they are not a capacity guarantee.
+
+## Configure peers
+
+The [sample config](examples/peers.json) uses loopback and unprivileged ports.
+Start a peer listening on `127.0.0.1:42179` in AS 64513, expecting AS 64512.
 BgpConsole listens on port 1179 and also dials the peer unless `passive` is
 true. With a remote router, use the actual peer and local bind addresses.
 The [sample routes](examples/routes.csv) are announced as supplied: no implicit
-AS prepend or next-hop rewrite. CLI paths are relative to the working directory.
+AS prepend or next-hop rewrite.
 
-To observe what a peer actually sends, add `--output received.csv` **on the
-receiver**. Choose a new filename; existing files are never overwritten.
+Use one JSON array even for a single peer. To migrate an old config, wrap its
+peer object in `[]`, give it a unique `name`, and move `--routes` and optional
+`--output` into its `routes` and `output` properties. Paths in each entry are
+relative to **peers.json**, not the process working directory. The host parses
+each distinct normalized absolute CSV path once at startup and keeps the parsed
+rows in memory. Peers sharing a file replay it independently; editing the file
+has no effect until restart. Memory scales with the total distinct input.
+
+For emulated routers connecting to one DUT, use distinct assigned `localAddress`
+values and router IDs. No network namespaces or address aliases are created by
+the application. Peers using the same local address and port share one TCP
+listener and must have distinct remote IPs for inbound dispatch.
+
+To observe what a peer actually sends, set `"output": "received.csv"` on the
+receiver's peer entry. For a one-entry config without `output`, the CLI also
+accepts `--output <file>` relative to the working directory. Choose a distinct
+new filename per peer; existing files are never overwritten.
 The UTF-8 CSV contains `peer,action,prefix,next_hop,as_path,origin,attributes_hex`,
 an optional `path_id`, then `local_pref,communities`. Absent attributes have empty cells.
 Each received IPv4 or negotiated IPv6 prefix gets its own row, including repeated announcements
@@ -23,11 +68,12 @@ and withdrawals. Withdrawals leave the attribute columns empty. `attributes_hex`
 lists `flags:type:value` in hex for each attribute; AS sets use braces in the
 readable `as_path`. An empty End-of-RIB marker has no prefix and produces no row.
 The dump stays open across reconnects and is flushed after each UPDATE. Slow
-disk writes backpressure the receiver instead of dropping rows. Omit `--output`
+disk writes backpressure the receiver instead of dropping rows. Omit `output`
 to skip dump decoding, formatting, and file writes.
 
 | JSON key | Meaning |
 |---|---|
+| `name`, `routes`, `output` | Unique name and route CSV path (required); receive dump path (optional). |
 | `localAddress`, `peerAddress` | Required transport IP literals of the same family. IPv6 routes can be exchanged over IPv4 TCP, and vice versa. |
 | `localAs`, `peerAs` | Required local and expected remote two-octet AS numbers (1-65535). |
 | `routerId` | Required nonzero, dotted-decimal BGP identifier. |
@@ -59,11 +105,11 @@ either on `withdraw`. Extended and large communities are not supported.
 
 ### Live announce and withdraw
 
-Start the sender with `--commands` in addition to `--config` and `--routes`.
+Start the sender with `--commands` in addition to `--config`.
 The controller owns stdin and stdout; logs remain on stderr. No server port or
 route table is added. A header-only CSV is valid if all routes will be dynamic.
 
-1. Read one JSON object per stdout line. Wait for `{"event":"ready","session":"..."}`.
+1. Read one JSON object per stdout line. Wait for `{"event":"ready","peer":"router-a","session":"..."}` for the intended peer.
    This means the initial CSV writes completed **locally**, not that the peer
    installed the routes. Delayed or withheld EOR does not block this event.
 2. Use that opaque session string in each stdin command. For example (replace
@@ -76,7 +122,7 @@ route table is added. A header-only CSV is valid if all routes will be dynamic.
 
 3. Read the result: `{"id":"a1","session":"SESSION","status":"written"}`.
    `written` means the frame write completed. Verify receipt at the receiver,
-   for example with `--output`. The command ID is for correlation, **not**
+   for example with the receiver's `output` file. The command ID is for correlation, **not**
    deduplication. Repeating an announcement, even unchanged, sends it again.
 
 IPv6 uses the same syntax with IPv6 prefixes and next hops. IPv4 with an IPv6
@@ -105,7 +151,7 @@ mutual `ipv6-unicast`; classic IPv4 EOR does not require an MP capability.
 A header-only CSV is a successful empty load. A failed load does not trigger
 automatic EOR. Disconnect cancels pending delays; reconnect starts a fresh replay.
 
-Received markers are reported on stderr, not as route rows in `--output`. The
+Received markers are reported on stderr, not as route rows in `output`. The
 wire markers have no path IDs even when ADD-PATH is active. **BgpConsole
 supports sending and receiving End-of-RIB (EOR), but does not support Graceful
 Restart (GR) or Long-Lived Graceful Restart (LLGR).** It does not advertise
@@ -165,6 +211,6 @@ Use `--help` for syntax. Status and errors go to stderr. After the CSV ends,
 the session stays connected. If the peer disconnects, BgpConsole can reconnect
 and replay the CSV from row one. **Ctrl+C** shuts down the listener and active
 connections. Exit codes: `0` for normal shutdown/help, `2` for invalid command
-syntax, `1` for invalid config, file or startup failure. CSV rows are validated
-during transmission: a later error stops the process but does not undo prior
-advertisements. See the [spec](SPEC.md) for CSV syntax and benchmark criteria.
+syntax, `1` for invalid config, file or startup failure. CSV syntax is validated
+before peering; encoding still depends on the negotiated session capabilities.
+See the [spec](SPEC.md) for CSV syntax and benchmark criteria.

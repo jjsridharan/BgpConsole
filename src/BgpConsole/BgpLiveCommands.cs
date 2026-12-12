@@ -29,7 +29,7 @@ internal sealed class BgpLiveCommands(TextWriter output)
     /// <summary>
     /// Published only after replay; a reconnect gets a fresh ID and mailbox.
     /// </summary>
-    private Session? current;
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, Session> sessions = new();
 
     /// <summary>
     /// Reads commands in order, waiting for one definitive result before taking the next.
@@ -123,15 +123,10 @@ internal sealed class BgpLiveCommands(TextWriter output)
             return;
         }
 
-        var session = Volatile.Read(ref current);
         string status;
-        if (session is null)
+        if (!sessions.TryGetValue(command.Session, out var session))
         {
-            status = "not_ready";
-        }
-        else if (session.Id != command.Session)
-        {
-            status = "stale_session";
+            status = sessions.IsEmpty ? "not_ready" : "stale_session";
         }
         else
         {
@@ -148,16 +143,16 @@ internal sealed class BgpLiveCommands(TextWriter output)
     /// <param name="families">Negotiated outbound ADD-PATH families.</param>
     /// <param name="write">The session's ordered writer.</param>
     /// <param name="token">This session's lifetime.</param>
-    internal async Task ServeSessionAsync(BgpMpCapabilities mp, BgpAddPathFamilies families, bool internalPeer,
+    internal async Task ServeSessionAsync(string? peerName, BgpMpCapabilities mp, BgpAddPathFamilies families, bool internalPeer,
         Func<Memory<byte>, int, ValueTask> write, CancellationToken token)
     {
         var session = new Session(Guid.NewGuid().ToString("N"),
             Channel.CreateBounded<(Command, TaskCompletionSource<string>)>(1));
         byte[] buffer = new byte[BgpMessageHeader.MaxLength];
-        Volatile.Write(ref current, session);
+        sessions[session.Id] = session;
         try
         {
-            Emit(new { @event = "ready", session = session.Id });
+            Emit(new { @event = "ready", peer = peerName, session = session.Id });
             await foreach (var (command, result) in session.Mailbox.Reader.ReadAllAsync(token))
             {
                 if (token.IsCancellationRequested)
@@ -194,7 +189,7 @@ internal sealed class BgpLiveCommands(TextWriter output)
         }
         finally
         {
-            Interlocked.CompareExchange(ref current, null, session);
+            sessions.TryRemove(session.Id, out _);
             session.Mailbox.Writer.TryComplete();
             while (session.Mailbox.Reader.TryRead(out var pending))
             {

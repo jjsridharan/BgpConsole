@@ -19,9 +19,12 @@ namespace BgpConsole;
 /// <param name="HoldTimeSeconds">Proposed hold time.</param>
 /// <param name="Passive">Disable outbound TCP attempts.</param>
 /// <param name="Capabilities">Named OPEN capabilities. Omit for a plain BGP-4 OPEN.</param>
-internal sealed record PeerConfig(string LocalAddress, string PeerAddress, ushort LocalAs, ushort PeerAs,
+/// <param name="Name">Unique peer name used in diagnostics and command readiness events.</param>
+/// <param name="Routes">Route CSV path, relative to the configuration file.</param>
+/// <param name="Output">Optional per-peer receive dump path, relative to the configuration file.</param>
+internal sealed record PeerConfig(string Name, string Routes, string LocalAddress, string PeerAddress, ushort LocalAs, ushort PeerAs,
     string RouterId, int ListenPort = 179, int PeerPort = 179, ushort HoldTimeSeconds = 90,
-    bool Passive = false, string[]? Capabilities = null, PeerConfig.AddPathConfig? AddPath = null, BgpEndOfRib? EndOfRib = null)
+    bool Passive = false, string[]? Capabilities = null, PeerConfig.AddPathConfig? AddPath = null, BgpEndOfRib? EndOfRib = null, string? Output = null)
 {
     /// <summary>
     /// Reads a case-sensitive camelCase config, rejecting typos and omitted required fields.
@@ -29,7 +32,7 @@ internal sealed record PeerConfig(string LocalAddress, string PeerAddress, ushor
     /// <param name="path">Source JSON file.</param>
     /// <param name="token">Cancels config I/O.</param>
     /// <returns>The configuration, before protocol validation.</returns>
-    internal static async Task<PeerConfig> LoadAsync(string path, CancellationToken token)
+    internal static async Task<PeerConfig[]> LoadAsync(string path, CancellationToken token)
     {
         await using var file = File.OpenRead(path);
         var options = new JsonSerializerOptions
@@ -40,8 +43,12 @@ internal sealed record PeerConfig(string LocalAddress, string PeerAddress, ushor
             UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow,
             AllowDuplicateProperties = false,
         };
-        return await JsonSerializer.DeserializeAsync<PeerConfig>(file, options, token)
-            ?? throw new InvalidDataException("Expected a JSON peer configuration object.");
+        var peers = await JsonSerializer.DeserializeAsync<PeerConfig[]>(file, options, token);
+        if (peers is not { Length: > 0 } || peers.Any(p => p is null))
+        {
+            throw new InvalidDataException("Expected a nonempty array of peer configurations.");
+        }
+        return peers;
     }
 
     /// <summary>

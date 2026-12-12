@@ -12,6 +12,11 @@ namespace BgpConsole;
 public sealed class BgpRouteFileSource(string path, bool internalPeer = false)
 {
     /// <summary>
+    /// Parsed startup snapshot shared between CLI peers; each enumeration gets its own cursor.
+    /// </summary>
+    internal IReadOnlyList<(BgpRoute Route, (IPNetwork Prefix, IPAddress NextHop)? Mp)>? Snapshot { get; init; }
+
+    /// <summary>
     /// Reads from row one on each invocation. Only consecutive matching routes share an UPDATE.
     /// </summary>
     /// <param name="cancellationToken">Stops reading and batching for the current session.</param>
@@ -39,7 +44,8 @@ public sealed class BgpRouteFileSource(string path, bool internalPeer = false)
         int baseSize = 0;
         int size = 0;
         int row = 1;
-        await foreach (var (route, mp) in BgpRouteCsvReader.ReadAnnouncementsAsync(path, cancellationToken))
+        var rows = Snapshot?.ToAsyncEnumerable() ?? BgpRouteCsvReader.ReadAnnouncementsAsync(path, cancellationToken);
+        await foreach (var (route, mp) in rows.WithCancellation(cancellationToken))
         {
             row++;
             bool changed = attributes.Length == 0 || !Equals(ipv6Hop, mp?.NextHop) ||

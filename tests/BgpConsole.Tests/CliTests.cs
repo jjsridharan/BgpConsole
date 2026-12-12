@@ -37,14 +37,15 @@ public sealed partial class CliTests
             string prefix = extended ? "198.51.100.0/24" : "2001:db8:1::/48";
             string[] names = extended ? (localOffer ? ["ipv4-unicast", "extended-next-hop"] : ["ipv4-unicast"])
                 : (localOffer ? ["ipv6-unicast"] : []);
-            await File.WriteAllTextAsync(config, JsonSerializer.Serialize(new
+            await File.WriteAllTextAsync(config, JsonSerializer.Serialize(new[] { new
             {
+                name = "test", routes, output = dump,
                 localAddress = "127.0.0.1", peerAddress = "127.0.0.1", listenPort = 0,
                 peerPort = ((IPEndPoint)peer.LocalEndpoint).Port, localAs = 64512, peerAs = 64513,
                 routerId = "192.0.2.1", capabilities = names,
-            }), token);
+            } }), token);
             await File.WriteAllTextAsync(routes, $"prefix,next_hop,as_path,origin\n{prefix},2001:db8::1,64512,igp\n203.0.113.0/24,192.0.2.1,64512,igp", token);
-            using var process = Start("--config", config, "--routes", routes, "--output", dump);
+            using var process = Start("--config", config);
             try
             {
                 using var client = await peer.AcceptTcpClientAsync(token);
@@ -105,17 +106,6 @@ public sealed partial class CliTests
                     Assert.Equal($"127.0.0.1,withdraw,{prefix},,,,,,", lines[2]);
                 }
 
-                // End via the CLI's fatal input path so its buffered file writer closes normally.
-                File.Delete(routes);
-                using var replay = await peer.AcceptTcpClientAsync(token);
-                using var replayStream = replay.GetStream();
-                await BgpMessageReader.ReadAsync(replayStream, buffer, token);
-                size = new BgpOpenMessage(64513, 0, 2, capabilities).Write(buffer.AsSpan(19));
-                await BgpMessageWriter.WriteAsync(replayStream, 1, buffer, size, token);
-                await BgpMessageReader.ReadAsync(replayStream, buffer, token);
-                await BgpMessageWriter.WriteAsync(replayStream, 4, buffer, 0, token);
-                await process.WaitForExitAsync(token);
-                Assert.Equal(1, process.ExitCode);
             }
             finally
             {
@@ -130,15 +120,15 @@ public sealed partial class CliTests
         {
             File.Delete(config);
             File.Delete(routes);
-            File.Delete(dump);
+            await DeleteDumpAsync(dump);
         }
     }
 
     /// <summary>
-    /// Checks OPEN configuration and CSV delivery, then forces a file error on replay and verifies the exit status.
+    /// Checks OPEN configuration and CSV delivery, then verifies replay ignores a later edit to the source file.
     /// </summary>
     [Fact]
-    public async Task ConfiguredProcessAdvertisesRoutesAndFailsOnBrokenReplay()
+    public async Task ConfiguredProcessAdvertisesAndReplaysOriginalSnapshot()
     {
         using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(20));
         var token = limit.Token;
@@ -149,18 +139,18 @@ public sealed partial class CliTests
         string output = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.csv");
         try
         {
-            await File.WriteAllTextAsync(config, JsonSerializer.Serialize(new
+            await File.WriteAllTextAsync(config, JsonSerializer.Serialize(new[] { new
             {
+                name = "test", routes, output,
                 localAddress = "127.0.0.1", peerAddress = "127.0.0.1", listenPort = 0,
                 peerPort = ((IPEndPoint)peer.LocalEndpoint).Port, localAs = 64512, peerAs = 64513,
                 routerId = "192.0.2.1", holdTimeSeconds = 0, capabilities = new[] { "ipv4-unicast" },
-            }), token);
+            } }), token);
             const string header = "prefix,next_hop,as_path,origin\n";
             await File.WriteAllTextAsync(routes, header + "203.0.113.0/24,192.0.2.1,64512,igp", token);
-            using var process = Start("--output", output, "--routes", routes, "--config", config);
+            using var process = Start("--config", config);
             try
             {
-                var diagnostics = process.StandardError.ReadToEndAsync(token);
                 byte[] buffer = new byte[4096];
                 for (int attempt = 0; attempt < 2; attempt++)
                 {
@@ -204,12 +194,11 @@ public sealed partial class CliTests
                     }
                     else
                     {
-                        await process.WaitForExitAsync(token);
+                        Assert.Equal(new BgpMessageHeader(45, 2), await BgpMessageReader.ReadAsync(stream, buffer, token));
+                        Assert.Equal(Convert.FromHexString("00000012400101004002040201FC00400304C000020118CB0071"), buffer[19..45]);
                     }
                 }
 
-                Assert.Equal(1, process.ExitCode);
-                Assert.Contains($"{routes}: row 2, column 1", await diagnostics);
             }
             finally
             {
@@ -224,7 +213,29 @@ public sealed partial class CliTests
         {
             File.Delete(config);
             File.Delete(routes);
-            File.Delete(output);
+            await DeleteDumpAsync(output);
+        }
+    }
+
+    /// <summary>
+    /// Windows can signal process exit before releasing a terminated process's file handles.
+    /// Retry sharing violations only, with a bounded cleanup deadline.
+    /// </summary>
+    /// <param name="path">This test's output file.</param>
+    private static async Task DeleteDumpAsync(string path)
+    {
+        var elapsed = Stopwatch.StartNew();
+        while (true)
+        {
+            try
+            {
+                File.Delete(path);
+                return;
+            }
+            catch (IOException ex) when (OperatingSystem.IsWindows() && (ex.HResult & 0xffff) == 32 && elapsed.Elapsed < TimeSpan.FromSeconds(3))
+            {
+                await Task.Delay(20);
+            }
         }
     }
 

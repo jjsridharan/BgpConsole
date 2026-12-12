@@ -55,6 +55,11 @@ public sealed class BgpPeerSessionManager
     internal BgpLiveCommands? LiveCommands { get; init; }
 
     /// <summary>
+    /// Configured name included in CLI readiness events.
+    /// </summary>
+    internal string? PeerName { get; init; }
+
+    /// <summary>
     /// Optional automatic EOR schedule for each session's initial load; disabled by default.
     /// </summary>
     public BgpEndOfRib? EndOfRib { get; init; }
@@ -111,6 +116,27 @@ public sealed class BgpPeerSessionManager
         ushort peerAs, CancellationToken cancellationToken, TimeProvider? clock = null, TimeSpan? retryInterval = null)
     {
         ArgumentNullException.ThrowIfNull(listener);
+        using (listener)
+        {
+            await RunPeerAsync(listener.LocalEndPoint, listener.AcceptAsync, peerEndpoint, localOpen, peerAs, cancellationToken, clock, retryInterval);
+        }
+    }
+
+    /// <summary>
+    /// Runs one peer using either a dedicated listener or a host-dispatched inbound socket stream.
+    /// </summary>
+    /// <param name="localEndpoint">Bound endpoint for outbound address selection.</param>
+    /// <param name="acceptSocket">Accepts sockets for this peer only.</param>
+    /// <param name="peerEndpoint">Configured remote endpoint.</param>
+    /// <param name="localOpen">Local identity and capabilities.</param>
+    /// <param name="peerAs">Expected remote AS.</param>
+    /// <param name="cancellationToken">Stops this manager.</param>
+    /// <param name="clock">Protocol clock.</param>
+    /// <param name="retryInterval">Outbound retry delay.</param>
+    internal async Task RunPeerAsync(IPEndPoint localEndpoint, Func<CancellationToken, ValueTask<Socket>> acceptSocket,
+        IPEndPoint peerEndpoint, BgpOpenMessage localOpen, ushort peerAs, CancellationToken cancellationToken,
+        TimeProvider? clock = null, TimeSpan? retryInterval = null)
+    {
         ArgumentNullException.ThrowIfNull(peerEndpoint);
         ArgumentNullException.ThrowIfNull(localOpen);
         EndOfRib?.Validate();
@@ -118,7 +144,7 @@ public sealed class BgpPeerSessionManager
         {
             throw new ArgumentException("Configure only one outbound UPDATE source.");
         }
-        if (listener.LocalEndPoint.AddressFamily != peerEndpoint.AddressFamily)
+        if (localEndpoint.AddressFamily != peerEndpoint.AddressFamily)
         {
             throw new ArgumentException("Local and peer endpoints must use the same address family.", nameof(peerEndpoint));
         }
@@ -148,7 +174,6 @@ public sealed class BgpPeerSessionManager
         }
         finally
         {
-            listener.Dispose();
             inboundProgress.State = BgpSessionState.Idle;
             outboundProgress.State = BgpSessionState.Idle;
             Volatile.Write(ref running, 0);
@@ -162,7 +187,7 @@ public sealed class BgpPeerSessionManager
             {
                 while (true)
                 {
-                    var socket = await listener.AcceptAsync(lifetime.Token);
+                    var socket = await acceptSocket(lifetime.Token);
                     if (!inbound.IsCompleted || !((IPEndPoint)socket.RemoteEndPoint!).Address.Equals(peerEndpoint.Address))
                     {
                         socket.Dispose();
@@ -202,7 +227,7 @@ public sealed class BgpPeerSessionManager
                 if (dial)
                 {
                     using var socket = new Socket(peerEndpoint.AddressFamily, SocketType.Stream, ProtocolType.Tcp);
-                    socket.Bind(new IPEndPoint(listener.LocalEndPoint.Address, 0));
+                    socket.Bind(new IPEndPoint(localEndpoint.Address, 0));
                     try
                     {
                         using (var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30), clock))
@@ -371,7 +396,7 @@ public sealed class BgpPeerSessionManager
         async Task RunCommandsAsync(BgpLiveCommands source, Task replayComplete)
         {
             await replayComplete.WaitAsync(stop.Token);
-            await source.ServeSessionAsync(capabilities, addPath.Send, internalPeer, WriteCommandAsync, stop.Token);
+            await source.ServeSessionAsync(PeerName, capabilities, addPath.Send, internalPeer, WriteCommandAsync, stop.Token);
 
             ValueTask WriteCommandAsync(Memory<byte> frame, int length)
             {

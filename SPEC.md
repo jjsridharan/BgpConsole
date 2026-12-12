@@ -66,9 +66,11 @@ The `path_id` column distinguishes multiple paths for one
 IPv4 or IPv6 unicast prefix. Announcements and withdrawals carry a four-byte
 ID only in the direction negotiated via RFC 7911 (see the README for examples).
 
-To advertise a CSV through the session API, configure `SessionUpdates` with
-`new BgpRouteFileSource(path, internalPeer: localAs == peerAs).ReadUpdatesAsync`. Each established session opens
-the file from row one. Consecutive rows with identical origin, ordered AS path,
+The CLI accepts one `peers.json` array, with one or more named peer entries.
+Each specifies its own route path. The host resolves paths relative to this
+file, parses each distinct CSV once before peering, and retains the snapshot
+until shutdown. Each established session replays its own cursor from row one
+and encodes for its own negotiated capabilities. Consecutive rows with identical origin, ordered AS path,
 next hop, communities and effective local preference share a frame up to the 4096-byte limit. End of file flushes the
 last batch without disconnecting the peer. By default neither family sends
 End-of-RIB. Optional per-family delays schedule one marker after successful
