@@ -72,7 +72,7 @@ internal static class Program
             var (local, peer, open) = config.Resolve();
             // Check access now, without parsing a potentially large route file twice.
             File.OpenRead(routePath).Dispose();
-            var source = new BgpRouteFileSource(routePath);
+            var source = new BgpRouteFileSource(routePath, config.LocalAs == config.PeerAs);
             var live = commands ? new BgpLiveCommands(Console.Out) : null;
             var manager = new BgpPeerSessionManager { Passive = config.Passive, SessionUpdates = ReadRoutesAsync, EndOfRib = config.EndOfRib, LiveCommands = live };
             manager.Established += (remote, outbound) =>
@@ -88,7 +88,7 @@ internal static class Program
             if (dump is not null)
             {
                 bool includePathId = BgpAddPath.Offers(open).Receive != BgpAddPathFamilies.None;
-                dump.WriteLine(BgpReceivedRouteCsv.Header + (includePathId ? ",path_id" : ""));
+                dump.WriteLine(BgpReceivedRouteCsv.Header + (includePathId ? ",path_id" : "") + ",local_pref,communities");
                 dump.Flush();
                 manager.DecodedUpdateReceived += update =>
                 {

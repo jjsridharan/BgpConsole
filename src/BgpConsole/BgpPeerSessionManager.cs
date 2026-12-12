@@ -285,7 +285,8 @@ public sealed class BgpPeerSessionManager
                     progress.State = BgpSessionState.Established;
                 }
 
-                await RunEstablishedAsync(stream, peer, outbound, hold, BgpMpCapabilities.Negotiate(localOpen, peer), addPath, clock, stop.Token);
+                await RunEstablishedAsync(stream, peer, outbound, hold, BgpMpCapabilities.Negotiate(localOpen, peer), addPath,
+                    localOpen.MyAs == peer.MyAs, clock, stop.Token);
             }
             catch (OperationCanceledException) when (lost.IsCancellationRequested && !lifetime.IsCancellationRequested)
             {
@@ -324,7 +325,7 @@ public sealed class BgpPeerSessionManager
     /// <param name="capabilities">Negotiated families and directional next-hop capabilities.</param>
     /// <param name="clock">Protocol timer clock.</param>
     /// <param name="token">Ends both directions of this connection.</param>
-    private async Task RunEstablishedAsync(Stream stream, BgpOpenMessage peer, bool outbound, ushort holdSeconds, BgpMpCapabilities capabilities, BgpAddPath addPath, TimeProvider clock, CancellationToken token)
+    private async Task RunEstablishedAsync(Stream stream, BgpOpenMessage peer, bool outbound, ushort holdSeconds, BgpMpCapabilities capabilities, BgpAddPath addPath, bool internalPeer, TimeProvider clock, CancellationToken token)
     {
         var hold = holdSeconds == 0 ? Timeout.InfiniteTimeSpan : TimeSpan.FromSeconds(holdSeconds);
         using var expired = new CancellationTokenSource();
@@ -370,7 +371,7 @@ public sealed class BgpPeerSessionManager
         async Task RunCommandsAsync(BgpLiveCommands source, Task replayComplete)
         {
             await replayComplete.WaitAsync(stop.Token);
-            await source.ServeSessionAsync(capabilities, addPath.Send, WriteCommandAsync, stop.Token);
+            await source.ServeSessionAsync(capabilities, addPath.Send, internalPeer, WriteCommandAsync, stop.Token);
 
             ValueTask WriteCommandAsync(Memory<byte> frame, int length)
             {
@@ -454,7 +455,8 @@ public sealed class BgpPeerSessionManager
                     }
                     continue;
                 }
-                int length = update.Write(buffer.AsSpan(BgpMessageHeader.Size), addPath.Send);
+                var outboundUpdate = BgpRoutePolicyAttributes.ForPeer(update, internalPeer);
+                int length = outboundUpdate.Write(buffer.AsSpan(BgpMessageHeader.Size), addPath.Send);
                 await WriteFrameAsync(BgpMessageType.Update, buffer, length);
             }
 

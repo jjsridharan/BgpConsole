@@ -18,6 +18,16 @@ public readonly record struct BgpRoute(BgpIpv4Prefix Prefix, uint NextHop, ReadO
     /// Optional explicit identifier for this route when advertised with ADD-PATH.
     /// </summary>
     public uint? PathId { get; init; }
+
+    /// <summary>
+    /// Optional iBGP local preference override.
+    /// </summary>
+    public uint? LocalPref { get; init; }
+
+    /// <summary>
+    /// Standard community values in input order.
+    /// </summary>
+    public ReadOnlyMemory<uint> Communities { get; init; }
 }
 
 /// <summary>
@@ -28,7 +38,7 @@ public static class BgpRouteCsvReader
     /// <summary>
     /// Column order for the initial announcement format.
     /// </summary>
-    private static readonly string[] Columns = ["prefix", "next_hop", "as_path", "origin", "path_id"];
+    private static readonly string[] Columns = ["prefix", "next_hop", "as_path", "origin"];
 
     /// <summary>
     /// Reads the header and yields validated rows in file order. Each enumeration starts at the beginning.
@@ -62,7 +72,7 @@ public static class BgpRouteCsvReader
         string path, [EnumeratorCancellation] CancellationToken cancellationToken)
     {
         int row = 0;
-        bool pathIds = false;
+        string[] columns = Columns;
         var hops = new NextHopCache();
         await foreach (string line in File.ReadLinesAsync(path, cancellationToken))
         {
@@ -70,11 +80,11 @@ public static class BgpRouteCsvReader
             row++;
             if (row == 1)
             {
-                pathIds = ReadHeader(line, path);
+                columns = ReadHeader(line, path);
                 continue;
             }
 
-            yield return ReadRoute(line, path, row, hops, pathIds);
+            yield return ReadRoute(line, path, row, hops, columns);
         }
 
         if (row == 0)
@@ -88,17 +98,27 @@ public static class BgpRouteCsvReader
     /// </summary>
     /// <param name="line">Header line.</param>
     /// <param name="path">Source file for diagnostics.</param>
-    private static bool ReadHeader(ReadOnlySpan<char> line, string path)
+    private static string[] ReadHeader(string line, string path)
     {
-        bool pathIds = line.Count(',') >= 4;
-        for (int i = 0; i < (pathIds ? 5 : 4); i++)
+        string[] fields = line.Split(',');
+        for (int i = 0; i < Math.Max(fields.Length, Columns.Length); i++)
         {
-            if (!Field(ref line, path, 1, i, pathIds).SequenceEqual(Columns[i]))
+            string name = i < fields.Length ? fields[i].Trim() : "";
+            if (name.Length >= 2 && name[0] == '"' && name[^1] == '"')
+            {
+                name = name[1..^1].Trim();
+            }
+            if (i < Columns.Length && name != Columns[i])
             {
                 throw Error(path, 1, i, $"expected header '{Columns[i]}'");
             }
+            if (i >= Columns.Length && (name is not ("path_id" or "local_pref" or "communities") || Array.IndexOf(fields, name, 0, i) >= 0))
+            {
+                throw new InvalidDataException($"{path}: row 1, column {i + 1}: unknown or duplicate column '{name}'.");
+            }
+            fields[i] = name;
         }
-        return pathIds;
+        return fields;
     }
 
     /// <summary>
@@ -109,7 +129,7 @@ public static class BgpRouteCsvReader
     /// <param name="row">One-based physical line number.</param>
     /// <param name="hops">Last successfully parsed next hop for this enumeration only.</param>
     /// <returns>The typed route.</returns>
-    private static (BgpRoute Route, (IPNetwork Prefix, IPAddress NextHop)? Mp) ReadRoute(ReadOnlySpan<char> line, string path, int row, NextHopCache hops, bool pathIds)
+    private static (BgpRoute Route, (IPNetwork Prefix, IPAddress NextHop)? Mp) ReadRoute(ReadOnlySpan<char> line, string path, int row, NextHopCache hops, string[] columns)
     {
         var cidr = Field(ref line, path, row, 0);
         int slash = cidr.IndexOf('/');
@@ -173,7 +193,7 @@ public static class BgpRouteCsvReader
             numbers[count++] = number;
         }
 
-        BgpOrigin origin = Field(ref line, path, row, 3, pathIds) switch
+        BgpOrigin origin = Field(ref line, path, row, 3, columns) switch
         {
             "igp" => BgpOrigin.Igp,
             "egp" => BgpOrigin.Egp,
@@ -181,19 +201,50 @@ public static class BgpRouteCsvReader
             _ => throw Error(path, row, 3, "expected igp, egp, or incomplete"),
         };
         uint? id = null;
-        if (pathIds)
+        uint? preference = null;
+        uint[] communities = [];
+        for (int i = Columns.Length; i < columns.Length; i++)
         {
-            var text = Field(ref line, path, row, 4, true);
-            if (!text.IsEmpty)
+            var text = Field(ref line, path, row, i, columns);
+            if (text.IsEmpty)
+            {
+                continue;
+            }
+            if (columns[i] == "communities")
+            {
+                List<uint> values = [];
+                foreach (var range in text.Split(' '))
+                {
+                    if (text[range].IsEmpty)
+                    {
+                        continue;
+                    }
+                    if (!BgpRoutePolicyAttributes.TryCommunity(text[range], out uint community))
+                    {
+                        throw Error(path, row, i, "expected space-separated high:low communities", columns);
+                    }
+                    values.Add(community);
+                }
+                communities = values.ToArray();
+            }
+            else
             {
                 if (!uint.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out uint value))
                 {
-                    throw Error(path, row, 4, "expected an unsigned 32-bit path identifier");
+                    throw Error(path, row, i, "expected an unsigned 32-bit integer", columns);
                 }
-                id = value;
+                if (columns[i] == "path_id")
+                {
+                    id = value;
+                }
+                else
+                {
+                    preference = value;
+                }
             }
         }
-        return (new BgpRoute(prefix, nextHop, numbers.AsMemory(0, count), origin) { PathId = id }, mp);
+        return (new BgpRoute(prefix, nextHop, numbers.AsMemory(0, count), origin)
+            { PathId = id, LocalPref = preference, Communities = communities }, mp);
     }
 
     /// <summary>
@@ -204,18 +255,19 @@ public static class BgpRouteCsvReader
     /// <param name="row">One-based line number.</param>
     /// <param name="column">Zero-based expected column.</param>
     /// <returns>Trimmed field text without enclosing quotes.</returns>
-    private static ReadOnlySpan<char> Field(ref ReadOnlySpan<char> line, string path, int row, int column, bool pathIds = false)
+    private static ReadOnlySpan<char> Field(ref ReadOnlySpan<char> line, string path, int row, int column, string[]? columns = null)
     {
         int comma = line.IndexOf(',');
-        int last = pathIds ? 4 : 3;
+        columns ??= Columns;
+        int last = columns.Length - 1;
         if (comma < 0 && column < last)
         {
-            throw Error(path, row, column + 1, "missing field");
+            throw Error(path, row, column + 1, "missing field", columns);
         }
 
         if (comma >= 0 && column == last)
         {
-            throw Error(path, row, column, $"unexpected extra field after {Columns[last]}");
+            throw Error(path, row, column, $"unexpected extra field after {columns[last]}", columns);
         }
 
         var text = (comma < 0 ? line : line[..comma]).Trim();
@@ -227,7 +279,7 @@ public static class BgpRouteCsvReader
 
         if (text.Contains('"'))
         {
-            throw Error(path, row, column, "invalid quoted field");
+            throw Error(path, row, column, "invalid quoted field", columns);
         }
 
         return text;
@@ -333,8 +385,8 @@ public static class BgpRouteCsvReader
     /// <param name="column">Zero-based expected column.</param>
     /// <param name="reason">Validation failure.</param>
     /// <returns>An error suitable for reporting to the operator.</returns>
-    private static InvalidDataException Error(string path, int row, int column, string reason)
+    private static InvalidDataException Error(string path, int row, int column, string reason, string[]? columns = null)
     {
-        return new InvalidDataException($"{path}: row {row}, column {column + 1} ({Columns[column]}): {reason}.");
+        return new InvalidDataException($"{path}: row {row}, column {column + 1} ({(columns ?? Columns)[column]}): {reason}.");
     }
 }

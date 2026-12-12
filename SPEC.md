@@ -34,7 +34,7 @@ optional output file records what the neighbor advertises back.
 
 ## Initial route CSV
 
-Use UTF-8, the exact header below, and one IPv4 announcement per subsequent line:
+Use UTF-8, the four leading columns below, and one announcement per subsequent line:
 
 ```csv
 prefix,next_hop,as_path,origin
@@ -58,14 +58,18 @@ fields, comments, and blank records are not supported. Header-only files are
 valid. The reader streams in order, preserves duplicates, and stops on the
 first invalid record with the file, physical row, and column in the error.
 
-An optional fifth `path_id` column distinguishes multiple paths for one
+The optional columns `path_id`, `local_pref`, and `communities` may follow in
+any order. `local_pref` is a uint32; iBGP announcements default to 100 and
+ordinary eBGP omits it. Standard communities are space-separated `high:low`
+pairs of uint16 values; an empty field omits the attribute.
+The `path_id` column distinguishes multiple paths for one
 IPv4 or IPv6 unicast prefix. Announcements and withdrawals carry a four-byte
 ID only in the direction negotiated via RFC 7911 (see the README for examples).
 
 To advertise a CSV through the session API, configure `SessionUpdates` with
-`new BgpRouteFileSource(path).ReadUpdatesAsync`. Each established session opens
+`new BgpRouteFileSource(path, internalPeer: localAs == peerAs).ReadUpdatesAsync`. Each established session opens
 the file from row one. Consecutive rows with identical origin, ordered AS path,
-and next hop share a frame up to the 4096-byte limit. End of file flushes the
+next hop, communities and effective local preference share a frame up to the 4096-byte limit. End of file flushes the
 last batch without disconnecting the peer. By default neither family sends
 End-of-RIB. Optional per-family delays schedule one marker after successful
 load completion on that session; omitting a family withholds its marker.

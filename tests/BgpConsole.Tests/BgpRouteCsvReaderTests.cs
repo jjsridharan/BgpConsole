@@ -69,6 +69,44 @@ public sealed class BgpRouteCsvReaderTests : IDisposable
     }
 
     /// <summary>
+    /// Validates community and preference values with diagnostics for the actual optional column.
+    /// </summary>
+    /// <param name="column">Policy attribute name.</param>
+    /// <param name="value">Invalid attribute text.</param>
+    [Theory]
+    [InlineData("communities", "64512:65536")]
+    [InlineData("local_pref", "-1")]
+    public async Task RejectsMalformedPolicyAttribute(string column, string value)
+    {
+        await File.WriteAllTextAsync(path, $"prefix,next_hop,as_path,origin,{column}\n0.0.0.0/0,192.0.2.1,,igp,{value}");
+        var error = await Assert.ThrowsAsync<InvalidDataException>(async () =>
+        {
+            await BgpRouteCsvReader.ReadAsync(path).ToListAsync();
+        });
+        Assert.Contains($"row 2, column 5 ({column})", error.Message);
+    }
+
+    /// <summary>
+    /// Verifies batching uses the effective on-wire values rather than merging distinct policy attributes.
+    /// </summary>
+    [Fact]
+    public async Task GroupsOnlyIdenticalPolicyAttributes()
+    {
+        await File.WriteAllTextAsync(path, """
+            prefix,next_hop,as_path,origin,communities,local_pref
+            192.0.2.0/24,198.51.100.1,,igp,64512:1,
+            192.0.3.0/24,198.51.100.1,,igp,64512:1,100
+            192.0.4.0/24,198.51.100.1,,igp,64512:1,0
+            192.0.5.0/24,198.51.100.1,,igp,64512:2,0
+            """);
+        var updates = await new BgpRouteFileSource(path, internalPeer: true).ReadUpdatesAsync().ToListAsync();
+        Assert.Equal(3, updates.Count);
+        Assert.Equal(2, updates[0].Announced.Count);
+        Assert.Equal("00000000", Convert.ToHexString(updates[1].Attributes.Single(a => a.Type == BgpPathAttributeType.LocalPreference).Value.Span));
+        Assert.Equal("FC000002", Convert.ToHexString(updates[2].Attributes.Single(a => a.Type == BgpPathAttributeType.Communities).Value.Span));
+    }
+
+    /// <summary>
     /// Requires a valid header even when there are no announcements.
     /// </summary>
     [Fact]

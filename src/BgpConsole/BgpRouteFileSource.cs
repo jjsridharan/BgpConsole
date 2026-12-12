@@ -8,7 +8,8 @@ namespace BgpConsole;
 /// Converts a CSV initial load into size-bounded IPv4 or IPv6 UPDATEs for a two-octet-AS session.
 /// </summary>
 /// <param name="path">Route CSV to reopen for each session.</param>
-public sealed class BgpRouteFileSource(string path)
+/// <param name="internalPeer">Whether this load is intended for an iBGP session.</param>
+public sealed class BgpRouteFileSource(string path, bool internalPeer = false)
 {
     /// <summary>
     /// Reads from row one on each invocation. Only consecutive matching routes share an UPDATE.
@@ -44,7 +45,9 @@ public sealed class BgpRouteFileSource(string path)
             bool changed = attributes.Length == 0 || !Equals(ipv6Hop, mp?.NextHop) ||
                 (mpPrefixes.Count != 0 && mpPrefixes[0].BaseAddress.AddressFamily != mp?.Prefix.BaseAddress.AddressFamily) ||
                 route.NextHop != previous.NextHop || route.Origin != previous.Origin ||
-                !route.AsPath.Span.SequenceEqual(previous.AsPath.Span);
+                !route.AsPath.Span.SequenceEqual(previous.AsPath.Span) ||
+                (internalPeer && (route.LocalPref ?? BgpRoutePolicyAttributes.DefaultLocalPref) != (previous.LocalPref ?? BgpRoutePolicyAttributes.DefaultLocalPref)) ||
+                !route.Communities.Span.SequenceEqual(previous.Communities.Span);
             int prefixSize = mp is { } entry ? 1 + (entry.Prefix.PrefixLength + 7) / 8 : route.Prefix.EncodedLength;
             var family = mp?.Prefix.BaseAddress.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6
                 ? BgpAddPathFamilies.Ipv6 : BgpAddPathFamilies.Ipv4;
@@ -78,7 +81,7 @@ public sealed class BgpRouteFileSource(string path)
                 }
 
                 ipv6Hop = mp?.NextHop;
-                attributes = EncodeAttributes(route, ipv6Hop is null);
+                attributes = EncodeAttributes(route, ipv6Hop is null, internalPeer);
                 baseSize = BgpMessageHeader.Size + 4 + (ipv6Hop is null ? 0 : 3 + mpLength);
                 foreach (var attribute in attributes)
                 {
@@ -137,7 +140,8 @@ public sealed class BgpRouteFileSource(string path)
     /// <param name="route">First announcement with these attributes.</param>
     /// <param name="classicNextHop">Include NEXT_HOP for classic IPv4 NLRI only.</param>
     /// <returns>The ORIGIN, AS_PATH and NEXT_HOP in wire order.</returns>
-    internal static BgpPathAttribute[] EncodeAttributes(BgpRoute route, bool classicNextHop)
+    /// <param name="internalPeer">Include LOCAL_PREF only for iBGP.</param>
+    internal static BgpPathAttribute[] EncodeAttributes(BgpRoute route, bool classicNextHop, bool internalPeer)
     {
         var numbers = route.AsPath.Span;
         int segments = (numbers.Length + byte.MaxValue - 1) / byte.MaxValue;
@@ -160,12 +164,24 @@ public sealed class BgpRouteFileSource(string path)
         const BgpPathAttributeFlags flags = BgpPathAttributeFlags.Transitive;
         var origin = new BgpPathAttribute(flags, BgpPathAttributeType.Origin, new byte[] { (byte)route.Origin });
         var pathAttribute = new BgpPathAttribute(flags, BgpPathAttributeType.AsPath, pathBytes);
-        if (!classicNextHop)
+        var attributes = new BgpPathAttribute[2 + (classicNextHop ? 1 : 0) + (internalPeer ? 1 : 0) + (route.Communities.IsEmpty ? 0 : 1)];
+        attributes[0] = origin;
+        attributes[1] = pathAttribute;
+        int index = 2;
+        if (classicNextHop)
         {
-            return [origin, pathAttribute];
+            byte[] nextHop = new byte[4];
+            BinaryPrimitives.WriteUInt32BigEndian(nextHop, route.NextHop);
+            attributes[index++] = new(flags, BgpPathAttributeType.NextHop, nextHop);
         }
-        byte[] nextHop = new byte[4];
-        BinaryPrimitives.WriteUInt32BigEndian(nextHop, route.NextHop);
-        return [origin, pathAttribute, new(flags, BgpPathAttributeType.NextHop, nextHop)];
+        if (internalPeer)
+        {
+            attributes[index++] = BgpRoutePolicyAttributes.Preference(route.LocalPref ?? BgpRoutePolicyAttributes.DefaultLocalPref);
+        }
+        if (!route.Communities.IsEmpty)
+        {
+            attributes[index] = BgpRoutePolicyAttributes.Communities(route.Communities.Span);
+        }
+        return attributes;
     }
 }

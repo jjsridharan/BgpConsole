@@ -22,6 +22,8 @@ public enum BgpPathAttributeType : byte
     Origin = 1,
     AsPath = 2,
     NextHop = 3,
+    LocalPreference = 5,
+    Communities = 8,
     MpReach = 14,
     MpUnreach = 15,
 }

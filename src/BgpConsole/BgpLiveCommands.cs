@@ -148,7 +148,7 @@ internal sealed class BgpLiveCommands(TextWriter output)
     /// <param name="families">Negotiated outbound ADD-PATH families.</param>
     /// <param name="write">The session's ordered writer.</param>
     /// <param name="token">This session's lifetime.</param>
-    internal async Task ServeSessionAsync(BgpMpCapabilities mp, BgpAddPathFamilies families,
+    internal async Task ServeSessionAsync(BgpMpCapabilities mp, BgpAddPathFamilies families, bool internalPeer,
         Func<Memory<byte>, int, ValueTask> write, CancellationToken token)
     {
         var session = new Session(Guid.NewGuid().ToString("N"),
@@ -165,7 +165,7 @@ internal sealed class BgpLiveCommands(TextWriter output)
                     result.TrySetResult("stale_session");
                     break;
                 }
-                var (update, error) = command.ToUpdate(families);
+                var (update, error) = command.ToUpdate(families, internalPeer);
                 if (update is null || !mp.Allows(update, sending: true))
                 {
                     result.TrySetResult(error ?? "family_not_negotiated");
@@ -232,14 +232,14 @@ internal sealed class BgpLiveCommands(TextWriter output)
     /// <param name="Origin">igp, egp or incomplete.</param>
     /// <param name="PathId">Required only for negotiated ADD-PATH send.</param>
     private sealed record Command(string Id, string Session, string Op, string Prefix, string? NextHop = null,
-        ushort[]? AsPath = null, string? Origin = null, uint? PathId = null)
+        ushort[]? AsPath = null, string? Origin = null, uint? PathId = null, uint? LocalPref = null, string[]? Communities = null)
     {
         /// <summary>
         /// Builds one stateless UPDATE, validating the route and path-ID contract before writing.
         /// </summary>
         /// <param name="families">Active outbound path-ID families.</param>
         /// <returns>The update or a stable validation error code.</returns>
-        internal (BgpUpdateMessage? Update, string? Error) ToUpdate(BgpAddPathFamilies families)
+        internal (BgpUpdateMessage? Update, string? Error) ToUpdate(BgpAddPathFamilies families, bool internalPeer)
         {
             int slash = Prefix.IndexOf('/');
             if (slash < 0 || Prefix.Contains('%') || !IPNetwork.TryParse(Prefix, out var network) ||
@@ -259,7 +259,7 @@ internal sealed class BgpLiveCommands(TextWriter output)
             uint[]? ids = PathId is uint id ? [id] : null;
             if (Op == "withdraw")
             {
-                if (NextHop is not null || AsPath is not null || Origin is not null)
+                if (NextHop is not null || AsPath is not null || Origin is not null || LocalPref.HasValue || Communities is not null)
                 {
                     return (null, "unexpected_attributes");
                 }
@@ -294,8 +294,17 @@ internal sealed class BgpLiveCommands(TextWriter output)
                 return (null, "invalid_origin");
             }
             bool classic = hop.AddressFamily == AddressFamily.InterNetwork;
-            var route = new BgpRoute(prefix, classic ? BinaryPrimitives.ReadUInt32BigEndian(hop.GetAddressBytes()) : 0, AsPath, origin.Value);
-            var attrs = BgpRouteFileSource.EncodeAttributes(route, classic);
+            uint[] values = Communities is { Length: > 0 } ? new uint[Communities.Length] : [];
+            for (int i = 0; i < values.Length; i++)
+            {
+                if (!BgpRoutePolicyAttributes.TryCommunity(Communities![i], out values[i]))
+                {
+                    return (null, "invalid_community");
+                }
+            }
+            var route = new BgpRoute(prefix, classic ? BinaryPrimitives.ReadUInt32BigEndian(hop.GetAddressBytes()) : 0, AsPath, origin.Value)
+                { LocalPref = LocalPref, Communities = values };
+            var attrs = BgpRouteFileSource.EncodeAttributes(route, classic, internalPeer);
             if (classic)
             {
                 return (new([], attrs, [prefix]), null);

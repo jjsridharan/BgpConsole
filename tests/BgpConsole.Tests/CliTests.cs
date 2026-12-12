@@ -102,7 +102,7 @@ public sealed partial class CliTests
                 if (receives)
                 {
                     Assert.StartsWith($"127.0.0.1,announce,{prefix},2001:db8::1,64512,igp,", lines[1]);
-                    Assert.Equal($"127.0.0.1,withdraw,{prefix},,,,", lines[2]);
+                    Assert.Equal($"127.0.0.1,withdraw,{prefix},,,,,,", lines[2]);
                 }
 
                 // End via the CLI's fatal input path so its buffered file writer closes normally.
@@ -195,11 +195,11 @@ public sealed partial class CliTests
                         using var liveDump = new StreamReader(new FileStream(output, FileMode.Open, FileAccess.Read, FileShare.ReadWrite));
                         Assert.Equal(new[]
                         {
-                            "peer,action,prefix,next_hop,as_path,origin,attributes_hex",
-                            "127.0.0.1,announce,198.51.100.0/24,192.0.2.2,64513,igp,40:01:00 40:02:0201FC01 40:03:C0000202",
-                            "127.0.0.1,announce,203.0.113.0/24,192.0.2.2,64513,igp,40:01:00 40:02:0201FC01 40:03:C0000202",
-                            "127.0.0.1,announce,198.51.100.0/24,192.0.2.3,64513,igp,40:01:00 40:02:0201FC01 40:03:C0000203",
-                            "127.0.0.1,withdraw,198.51.100.0/24,,,,",
+                            "peer,action,prefix,next_hop,as_path,origin,attributes_hex,local_pref,communities",
+                            "127.0.0.1,announce,198.51.100.0/24,192.0.2.2,64513,igp,40:01:00 40:02:0201FC01 40:03:C0000202,,",
+                            "127.0.0.1,announce,203.0.113.0/24,192.0.2.2,64513,igp,40:01:00 40:02:0201FC01 40:03:C0000202,,",
+                            "127.0.0.1,announce,198.51.100.0/24,192.0.2.3,64513,igp,40:01:00 40:02:0201FC01 40:03:C0000203,,",
+                            "127.0.0.1,withdraw,198.51.100.0/24,,,,,,",
                         }, (await liveDump.ReadToEndAsync(token)).Split(Environment.NewLine, StringSplitOptions.RemoveEmptyEntries));
                     }
                     else

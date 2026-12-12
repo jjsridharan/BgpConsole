@@ -11,11 +11,12 @@ public sealed partial class CliTests
     /// </summary>
     /// <param name="ipv6">Use MP IPv6 rather than classic IPv4.</param>
     /// <param name="identified">Negotiate path IDs for the tested family.</param>
+    /// <param name="internalPeer">Match the local AS to exercise mandatory iBGP LOCAL_PREF.</param>
     [Theory]
-    [InlineData(false, true)]
-    [InlineData(true, true)]
-    [InlineData(false, false)]
-    public async Task LiveCommandsAreStatelessAndSessionBound(bool ipv6, bool identified)
+    [InlineData(false, true, true)]
+    [InlineData(true, true, true)]
+    [InlineData(false, false, false)]
+    public async Task LiveCommandsAreStatelessAndSessionBound(bool ipv6, bool identified, bool internalPeer)
     {
         using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(25));
         var token = limit.Token;
@@ -32,7 +33,7 @@ public sealed partial class CliTests
             await File.WriteAllTextAsync(config, JsonSerializer.Serialize(new
             {
                 localAddress = "127.0.0.1", peerAddress = "127.0.0.1", listenPort = 0,
-                peerPort = ((IPEndPoint)listener.LocalEndpoint).Port, localAs = 64512, peerAs = 64513,
+                peerPort = ((IPEndPoint)listener.LocalEndpoint).Port, localAs = 64512, peerAs = internalPeer ? 64512 : 64513,
                 routerId = "192.0.2.1", holdTimeSeconds = 0, capabilities = new[] { "ipv6-unicast" },
                 addPath = new { ipv4 = "send", ipv6 = "send" }, endOfRib = new { ipv6DelaySeconds = 300 },
             }), token);
@@ -55,7 +56,7 @@ public sealed partial class CliTests
                     {
                         caps.Add(new(69, Convert.FromHexString(ipv6 ? "00020101" : "00010101")));
                     }
-                    var peer = new BgpOpenMessage(64513, 0, 2, caps);
+                    var peer = new BgpOpenMessage(internalPeer ? (ushort)64512 : (ushort)64513, 0, 2, caps);
                     int size = peer.Write(buffer.AsSpan(19));
                     await BgpMessageWriter.WriteAsync(stream, 1, buffer, size, token);
                     Assert.Equal(new BgpMessageHeader(19, 4), await BgpMessageReader.ReadAsync(stream, buffer, token));
@@ -87,7 +88,8 @@ public sealed partial class CliTests
                     await Request(new { op = "withdraw", prefix = "invalid", pathId }, session, "invalid_prefix");
                     for (int repeat = 0; repeat < 2; repeat++)
                     {
-                        await Request(new { op = "announce", prefix, nextHop = otherHop, asPath = new[] { 64512 }, origin = "igp", pathId }, session, "written");
+                        await Request(new { op = "announce", prefix, nextHop = otherHop, asPath = new[] { 64512 }, origin = "igp", pathId,
+                            localPref = 200, communities = new[] { "64512:42", "65535:65281" } }, session, "written");
                         await ExpectUpdate(false, otherHop, pathId);
                     }
                     await Request(new { op = "withdraw", prefix, pathId }, session, "written");
@@ -100,6 +102,28 @@ public sealed partial class CliTests
                         var header = await BgpMessageReader.ReadAsync(stream, buffer, token) ?? throw new EndOfStreamException();
                         Assert.Equal(2, header.Type);
                         var update = BgpUpdateMessage.Read(buffer.AsMemory(19, header.Length - 19), family);
+                        var preference = update.Attributes.Where(a => a.Type == BgpPathAttributeType.LocalPreference);
+                        if (internalPeer && !withdraw)
+                        {
+                            var attr = Assert.Single(preference);
+                            Assert.Equal(BgpPathAttributeFlags.Transitive, attr.Flags);
+                            Assert.Equal(Convert.FromHexString(expectedHop == otherHop ? "000000C8" : "00000064"), attr.Value.ToArray());
+                        }
+                        else
+                        {
+                            Assert.Empty(preference);
+                        }
+                        var communities = update.Attributes.Where(a => a.Type == BgpPathAttributeType.Communities);
+                        if (expectedHop == otherHop && !withdraw)
+                        {
+                            var attr = Assert.Single(communities);
+                            Assert.Equal(BgpPathAttributeFlags.Optional | BgpPathAttributeFlags.Transitive, attr.Flags);
+                            Assert.Equal(Convert.FromHexString("FC00002AFFFFFF01"), attr.Value.ToArray());
+                        }
+                        else
+                        {
+                            Assert.Empty(communities);
+                        }
                         if (ipv6)
                         {
                             var attr = update.Attributes[0];

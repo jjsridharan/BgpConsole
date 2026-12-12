@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Buffers.Binary;
 using System.Net;
 
 namespace BgpConsole;
@@ -24,7 +25,7 @@ internal static class BgpReceivedRouteCsv
         string source = peer.ToString();
         foreach (var prefix in update.Withdrawn)
         {
-            writer.WriteLine($"{source},withdraw,{FormatPrefix(prefix)},,,,{Suffix(prefix.PathId)}");
+            writer.WriteLine($"{source},withdraw,{FormatPrefix(prefix)},,,,{Suffix(prefix.PathId)},,");
         }
 
         List<IPNetwork>? mpAnnounced = null;
@@ -42,7 +43,7 @@ internal static class BgpReceivedRouteCsv
             {
                 for (int i = 0; i < networks.Count; i++)
                 {
-                    writer.WriteLine($"{source},withdraw,{networks[i]},,,,{Suffix(ids?[i])}");
+                    writer.WriteLine($"{source},withdraw,{networks[i]},,,,{Suffix(ids?[i])},,");
                 }
             }
             else
@@ -55,13 +56,34 @@ internal static class BgpReceivedRouteCsv
 
         if (update.Announced.Count != 0 || mpAnnounced is { Count: > 0 })
         {
-            string nextHop = "", asPath = "", origin = "";
+            string nextHop = "", asPath = "", origin = "", localPref = "", communities = "";
             var raw = new List<string>(update.Attributes.Count);
             foreach (var attribute in update.Attributes)
             {
                 raw.Add($"{(byte)attribute.Flags:X2}:{(byte)attribute.Type:X2}:{Convert.ToHexString(attribute.Value.Span)}");
                 switch (attribute.Type)
                 {
+                    case BgpPathAttributeType.LocalPreference:
+                        if (attribute.Value.Length != sizeof(uint))
+                        {
+                            throw new InvalidDataException("LOCAL_PREF requires four octets.");
+                        }
+                        localPref = BinaryPrimitives.ReadUInt32BigEndian(attribute.Value.Span).ToString(CultureInfo.InvariantCulture);
+                        break;
+                    case BgpPathAttributeType.Communities:
+                        var bytes = attribute.Value.Span;
+                        if (bytes.IsEmpty || bytes.Length % sizeof(uint) != 0)
+                        {
+                            throw new InvalidDataException("COMMUNITIES requires one or more four-octet values.");
+                        }
+                        var formatted = new List<string>(bytes.Length / sizeof(uint));
+                        while (!bytes.IsEmpty)
+                        {
+                            formatted.Add(FormattableString.Invariant($"{BinaryPrimitives.ReadUInt16BigEndian(bytes)}:{BinaryPrimitives.ReadUInt16BigEndian(bytes[2..])}"));
+                            bytes = bytes[sizeof(uint)..];
+                        }
+                        communities = string.Join(' ', formatted);
+                        break;
                     case BgpPathAttributeType.Origin:
                         origin = attribute.ReadOrigin().ToString().ToLowerInvariant();
                         break;
@@ -86,12 +108,12 @@ internal static class BgpReceivedRouteCsv
             {
                 for (int i = 0; i < mpAnnounced.Count; i++)
                 {
-                    writer.WriteLine($"{source},announce,{mpAnnounced[i]},{mpHop},{attributes}{Suffix(mpIds?[i])}");
+                    writer.WriteLine($"{source},announce,{mpAnnounced[i]},{mpHop},{attributes}{Suffix(mpIds?[i])},{localPref},{communities}");
                 }
             }
             foreach (var prefix in update.Announced)
             {
-                writer.WriteLine($"{source},announce,{FormatPrefix(prefix)},{nextHop},{attributes}{Suffix(prefix.PathId)}");
+                writer.WriteLine($"{source},announce,{FormatPrefix(prefix)},{nextHop},{attributes}{Suffix(prefix.PathId)},{localPref},{communities}");
             }
         }
 

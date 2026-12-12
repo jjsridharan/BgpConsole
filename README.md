@@ -16,7 +16,8 @@ AS prepend or next-hop rewrite. CLI paths are relative to the working directory.
 
 To observe what a peer actually sends, add `--output received.csv` **on the
 receiver**. Choose a new filename; existing files are never overwritten.
-The UTF-8 CSV contains `peer,action,prefix,next_hop,as_path,origin,attributes_hex`.
+The UTF-8 CSV contains `peer,action,prefix,next_hop,as_path,origin,attributes_hex`,
+an optional `path_id`, then `local_pref,communities`. Absent attributes have empty cells.
 Each received IPv4 or negotiated IPv6 prefix gets its own row, including repeated announcements
 and withdrawals. Withdrawals leave the attribute columns empty. `attributes_hex`
 lists `flags:type:value` in hex for each attribute; AS sets use braces in the
@@ -36,6 +37,25 @@ to skip dump decoding, formatting, and file writes.
 | `capabilities` | Optional array: `ipv4-unicast`, `ipv6-unicast`, `extended-next-hop`. Default `[]`. `extended-next-hop` requires `ipv4-unicast`. Four-octet AS and arbitrary capability codes are not supported. |
 | `addPath` | Optional object, e.g. `{"ipv4":"both","ipv6":"receive"}`. Each direction is `none` (default), `send`, `receive`, or `both`. IPv6 requires `ipv6-unicast`. |
 | `endOfRib` | Optional object. For each family, a missing or `null` delay withholds its automatic marker, `0` sends immediately after the initial load, and a positive number delays it by that many seconds. |
+
+### LOCAL_PREF and standard communities
+
+CSV announcements can append any of `path_id`, `local_pref`, and `communities`
+in any order after the four required columns. For example:
+
+```csv
+prefix,next_hop,as_path,origin,local_pref,communities
+198.51.100.0/24,192.0.2.1,64512,igp,200,64512:42 64512:43
+```
+
+`LOCAL_PREF` is **well-known discretionary**, but must accompany route
+announcements on iBGP sessions. When the local and peer AS match, BgpConsole
+sends the unsigned 32-bit override or defaults to 100. On ordinary eBGP it
+omits LOCAL_PREF even if specified. `COMMUNITIES` is **optional transitive**:
+each `high:low` pair contains two decimal 16-bit integers. Omit or leave the
+field empty to send no communities. Live `announce` accepts the same attributes
+as `"localPref":200,"communities":["64512:42","64512:43"]`. Do not supply
+either on `withdraw`. Extended and large communities are not supported.
 
 ### Live announce and withdraw
 
@@ -107,11 +127,11 @@ prefix,next_hop,as_path,origin,path_id
 2001:db8:1::/48,2001:db8::2,64513,igp,200
 ```
 
-`path_id` is an optional fifth column. IDs are unsigned 32-bit integers; choose
+`path_id` is an optional input column. IDs are unsigned 32-bit integers; choose
 distinct IDs for distinct paths to the same prefix. A missing or blank ID uses
 zero when sending with ADD-PATH, or ordinary NLRI otherwise. An explicit ID
 without negotiated send permission fails the file load rather than silently
-collapsing paths. The dump adds a trailing `path_id` column if local receive is
+collapsing paths. The dump adds a `path_id` column if local receive is
 configured; cells are blank for ordinary NLRI and populated for identified
 announcements and withdrawals. Input CSV is still an initial announcement list.
 
