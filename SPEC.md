@@ -80,7 +80,7 @@ An error partway through a load cannot retract frames already sent.
 After successful initial replay, opt-in JSON Lines commands on stdin can
 announce a complete route or withdraw a specific prefix/path ID on the named
 session. No advertised-route table, deduplication, or replay of live commands.
-The [CLI protocol](README.md#live-announce-and-withdraw) describes readiness
+The [CLI protocol](docs/04-live-commands.md) describes readiness
 and errors; neither readiness nor a successful local write proves peer receipt.
 Use public BGP specifications and original fixtures; no internal
 libraries, source, or lab configuration are prerequisites.
