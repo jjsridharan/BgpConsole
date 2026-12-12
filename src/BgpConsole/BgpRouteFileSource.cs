@@ -137,7 +137,7 @@ public sealed class BgpRouteFileSource(string path)
     /// <param name="route">First announcement with these attributes.</param>
     /// <param name="classicNextHop">Include NEXT_HOP for classic IPv4 NLRI only.</param>
     /// <returns>The ORIGIN, AS_PATH and NEXT_HOP in wire order.</returns>
-    private static BgpPathAttribute[] EncodeAttributes(BgpRoute route, bool classicNextHop)
+    internal static BgpPathAttribute[] EncodeAttributes(BgpRoute route, bool classicNextHop)
     {
         var numbers = route.AsPath.Span;
         int segments = (numbers.Length + byte.MaxValue - 1) / byte.MaxValue;

@@ -13,7 +13,7 @@ internal static class Program
     /// <summary>
     /// Command syntax printed for help and usage errors.
     /// </summary>
-    private const string Usage = "Usage: BgpConsole --config <peer.json> --routes <routes.csv> [--output <received.csv>]";
+    private const string Usage = "Usage: BgpConsole --config <peer.json> --routes <routes.csv> [--output <received.csv>] [--commands]";
 
     /// <summary>
     /// Runs until Ctrl+C, a startup error, or a fatal input failure.
@@ -29,18 +29,25 @@ internal static class Program
         }
 
         var paths = new Dictionary<string, string>(StringComparer.Ordinal);
-        for (int i = 0; i + 1 < args.Length; i += 2)
+        bool commands = false;
+        for (int i = 0; i < args.Length; i++)
         {
-            if (args[i] is not ("--config" or "--routes" or "--output") ||
+            if (args[i] == "--commands" && !commands)
+            {
+                commands = true;
+                continue;
+            }
+            if (i + 1 >= args.Length || args[i] is not ("--config" or "--routes" or "--output") ||
                 string.IsNullOrWhiteSpace(args[i + 1]) || args[i + 1].StartsWith("--", StringComparison.Ordinal) ||
                 !paths.TryAdd(args[i], args[i + 1]))
             {
                 Console.Error.WriteLine(Usage);
                 return 2;
             }
+            i++;
         }
 
-        if (args.Length % 2 != 0 || !paths.TryGetValue("--config", out string? configPath) ||
+        if (!paths.TryGetValue("--config", out string? configPath) ||
             !paths.TryGetValue("--routes", out string? routePath))
         {
             Console.Error.WriteLine(Usage);
@@ -66,7 +73,8 @@ internal static class Program
             // Check access now, without parsing a potentially large route file twice.
             File.OpenRead(routePath).Dispose();
             var source = new BgpRouteFileSource(routePath);
-            var manager = new BgpPeerSessionManager { Passive = config.Passive, SessionUpdates = ReadRoutesAsync, EndOfRib = config.EndOfRib };
+            var live = commands ? new BgpLiveCommands(Console.Out) : null;
+            var manager = new BgpPeerSessionManager { Passive = config.Passive, SessionUpdates = ReadRoutesAsync, EndOfRib = config.EndOfRib, LiveCommands = live };
             manager.Established += (remote, outbound) =>
             {
                 Console.Error.WriteLine($"Established {peer.Address} AS {remote.MyAs} ({(outbound ? "outbound" : "inbound")}).");
@@ -98,7 +106,30 @@ internal static class Program
             }
 
             Console.Error.WriteLine($"Listening on {listener.LocalEndPoint}; peer {peer}; passive={config.Passive}.");
-            await manager.RunAsync(listener, peer, open, config.PeerAs, stop.Token);
+            var run = manager.RunAsync(listener, peer, open, config.PeerAs, stop.Token);
+            if (live is not null)
+            {
+                // Interactive console reads can block a thread; never run one on the BGP supervisor.
+                var input = Task.Run(async () =>
+                {
+                    using var stdin = new StreamReader(Console.OpenStandardInput());
+                    await live.ReadAsync(stdin, stop.Token);
+                });
+                if (await Task.WhenAny(run, input) == input && input.IsFaulted)
+                {
+                    await stop.CancelAsync();
+                    try
+                    {
+                        await run;
+                    }
+                    catch (OperationCanceledException) when (stop.IsCancellationRequested)
+                    {
+                        // Propagate the original input error below.
+                    }
+                    await input;
+                }
+            }
+            await run;
 
             async IAsyncEnumerable<BgpUpdateMessage> ReadRoutesAsync(BgpAddPathFamilies families, [EnumeratorCancellation] CancellationToken token)
             {

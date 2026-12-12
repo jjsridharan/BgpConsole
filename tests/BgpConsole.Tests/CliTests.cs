@@ -8,7 +8,7 @@ namespace BgpConsole.Tests;
 /// <summary>
 /// Runs the actual CLI with a temporary config and an independently scripted loopback peer.
 /// </summary>
-public sealed class CliTests
+public sealed partial class CliTests
 {
     /// <summary>
     /// Checks native IPv6 and directional extended next-hop permissions on a real CLI connection.
@@ -235,7 +235,13 @@ public sealed class CliTests
     /// <returns>The owned child process.</returns>
     private static Process Start(params string[] args)
     {
-        var info = new ProcessStartInfo("dotnet") { UseShellExecute = false, RedirectStandardError = true };
+        var info = new ProcessStartInfo("dotnet")
+        {
+            UseShellExecute = false,
+            RedirectStandardError = true,
+            RedirectStandardInput = args.Contains("--commands"),
+            RedirectStandardOutput = args.Contains("--commands"),
+        };
         info.ArgumentList.Add(typeof(BgpHandshake).Assembly.Location);
         foreach (string arg in args)
         {

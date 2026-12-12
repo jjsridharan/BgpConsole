@@ -50,6 +50,11 @@ public sealed class BgpPeerSessionManager
     public bool Passive { get; init; }
 
     /// <summary>
+    /// Optional CLI command source; enabled only after a successful initial load.
+    /// </summary>
+    internal BgpLiveCommands? LiveCommands { get; init; }
+
+    /// <summary>
     /// Optional automatic EOR schedule for each session's initial load; disabled by default.
     /// </summary>
     public BgpEndOfRib? EndOfRib { get; init; }
@@ -332,16 +337,18 @@ public sealed class BgpPeerSessionManager
         Task reader = ReceiveAsync();
         Task writer = KeepaliveAsync();
         Task? advertisements = null;
+        var ready = LiveCommands is null ? null : new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task? commands = LiveCommands is { } live && ready is not null ? RunCommandsAsync(live, ready.Task) : null;
         try
         {
             try
             {
                 Established?.Invoke(peer, outbound);
                 var updates = SessionUpdates?.Invoke(addPath.Send, stop.Token) ?? OutboundUpdates?.Invoke(stop.Token);
-                if (updates is not null || EndOfRib is not null)
+                if (updates is not null || EndOfRib is not null || commands is not null)
                 {
                     advertisements = SendUpdatesAsync(updates ?? AsyncEnumerable.Empty<BgpUpdateMessage>());
-                    await Task.WhenAny(reader, writer, advertisements);
+                    await Task.WhenAny(reader, writer, advertisements, commands ?? advertisements);
                 }
                 else
                 {
@@ -351,13 +358,24 @@ public sealed class BgpPeerSessionManager
             finally
             {
                 await stop.CancelAsync();
-                await Task.WhenAll(reader, writer, advertisements ?? Task.CompletedTask);
+                await Task.WhenAll(reader, writer, advertisements ?? Task.CompletedTask, commands ?? Task.CompletedTask);
             }
         }
         catch (OperationCanceledException) when (expired.IsCancellationRequested && !token.IsCancellationRequested)
         {
             await SendNotificationAsync(stream, BgpNotificationMessage.HoldTimerExpired, clock, token);
             Trace.TraceWarning("BGP hold timer expired.");
+        }
+
+        async Task RunCommandsAsync(BgpLiveCommands source, Task replayComplete)
+        {
+            await replayComplete.WaitAsync(stop.Token);
+            await source.ServeSessionAsync(capabilities, addPath.Send, WriteCommandAsync, stop.Token);
+
+            ValueTask WriteCommandAsync(Memory<byte> frame, int length)
+            {
+                return WriteFrameAsync(BgpMessageType.Update, frame, length);
+            }
         }
 
         async Task ReceiveAsync()
@@ -440,6 +458,7 @@ public sealed class BgpPeerSessionManager
                 await WriteFrameAsync(BgpMessageType.Update, buffer, length);
             }
 
+            ready?.TrySetResult();
             if (EndOfRib is not null)
             {
                 await EndOfRib.SendAsync(capabilities.Ipv6, WriteMarker, clock, stop.Token);
